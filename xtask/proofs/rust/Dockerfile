@@ -1,4 +1,4 @@
-FROM docker.io/library/rust:1.99.1-trixie@sha256:767c71592f7d1f3f242292000f8efd4e67b6732363da176772f4d220332e264f AS worker
+FROM docker.io/library/rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS worker
 
 ENV CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0
 WORKDIR /source
@@ -17,7 +17,7 @@ FROM worker AS boundary
 ENV CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/out/build TMPDIR=/out/tmp
 RUN mkdir -p /out/tmp
 
-FROM docker.io/library/rust:1.99.1-trixie@sha256:767c71592f7d1f3f242292000f8efd4e67b6732363da176772f4d220332e264f AS tools
+FROM docker.io/library/rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS tools
 
 ENV CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0
 RUN rustup toolchain install nightly-2026-08-21 --profile minimal --component miri --component rust-src \
