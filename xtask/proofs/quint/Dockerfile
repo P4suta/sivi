@@ -1,5 +1,5 @@
 # The offline host of the Quint obligations, which `just proofs` runs with `--network none`.
-FROM docker.io/library/eclipse-temurin:27-jre@sha256:8f8cfda6393f63a029dbe83ceda4c19a31d268184662e96d9641f57afdaf870b AS java
+FROM docker.io/library/eclipse-temurin:27-jre@sha256:3c6bf5a5c6d9365435904811c1909a6e34a6a10e9244a77443eebc9291d4f0c7 AS java
 
 FROM docker.io/library/node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
 COPY --from=java /opt/java/openjdk /opt/java/openjdk
