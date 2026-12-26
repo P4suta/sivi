@@ -18,32 +18,6 @@ fn only_verifier_names_select_a_verifier() {
 }
 
 #[test]
-fn a_status_alone_never_overrides_exhaustion() {
-    use xtask::worker::completed;
-    for exit in [0, 1, 12, 42, 123] {
-        assert!(completed(exit, false, false));
-        assert!(!completed(exit, true, false));
-        assert!(!completed(exit, false, true));
-        assert!(!completed(exit, true, true));
-    }
-    for exit in [
-        i32::MIN,
-        -1,
-        124,
-        125,
-        126,
-        127,
-        130,
-        137,
-        143,
-        255,
-        i32::MAX,
-    ] {
-        assert!(!completed(exit, false, false));
-    }
-}
-
-#[test]
 fn the_standard_budget_and_a_smaller_budget_are_admitted() {
     use xtask::worker::Limits;
     assert!(Limits::STANDARD.bounded());

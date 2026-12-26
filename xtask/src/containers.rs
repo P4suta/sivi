@@ -108,6 +108,14 @@ struct State {
     started_at: String,
 }
 
+fn completed(state: &State) -> bool {
+    worker::completed(
+        state.exit_code,
+        state.oom_killed,
+        state.running || !state.error.is_empty() || state.started_at == DOCKER_NOT_STARTED,
+    )
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Inspection {
@@ -570,11 +578,7 @@ impl<'a> Campaign<'a> {
             "the owned worker still runs; its reservation is retained"
         );
         let result = finish(monitored, stopped).and_then(|()| {
-            if !worker::completed(
-                after.state.exit_code,
-                after.state.oom_killed,
-                !after.state.error.is_empty() || after.state.started_at == DOCKER_NOT_STARTED,
-            ) {
+            if !completed(&after.state) {
                 return Err(anyhow::Error::new(Incomplete {
                     oom: after.state.oom_killed,
                     exit: after.state.exit_code,
@@ -1328,6 +1332,34 @@ mod tests {
                 .collect();
             assert_eq!(options, ["max-size=10m", "max-file=1", "compress=false"]);
         }
+    }
+
+    #[test]
+    fn a_worker_needs_a_clean_start_and_a_complete_exit() {
+        let mut state = super::State {
+            running: false,
+            oom_killed: false,
+            exit_code: 0,
+            error: String::new(),
+            started_at: "2026-01-01T00:00:00Z".into(),
+        };
+        for code in (0..=255).chain([i32::MIN, -1, i32::MAX]) {
+            state.exit_code = code;
+            assert_eq!(super::completed(&state), (0..124).contains(&code));
+            state.oom_killed = true;
+            assert!(!super::completed(&state));
+            state.error = "engine failure".into();
+            assert!(!super::completed(&state));
+            state.oom_killed = false;
+            assert!(!super::completed(&state));
+            state.error.clear();
+        }
+        state.exit_code = 0;
+        state.running = true;
+        assert!(!super::completed(&state));
+        state.running = false;
+        state.started_at = super::DOCKER_NOT_STARTED.into();
+        assert!(!super::completed(&state));
     }
 
     #[test]
