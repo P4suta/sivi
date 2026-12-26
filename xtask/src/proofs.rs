@@ -1137,6 +1137,19 @@ mod tests {
     }
 
     #[test]
+    fn the_workspace_declares_each_current_harness_and_probe() {
+        let root = crate::root().unwrap();
+        let discovered = super::discover(&root).unwrap();
+        let manifest = crate::obligations::load(&root).unwrap();
+        let sources = |source: &str| crate::fs::read_to_string(&root.join(source));
+        assert_ne!(discovered, Vec::new());
+        assert_eq!(
+            inventory_findings(&discovered, &manifest, &sources),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
     fn the_inventory_must_match_the_rule_modules() {
         let discovered = discovered();
         let manifest: Manifest = toml::from_str(
