@@ -94,10 +94,11 @@ pub enum Tool {
     /// Docker, which hosts the verifiers that ship as Java programs.
     Docker,
     Timeout,
+    WorkerShell,
 }
 
 impl Tool {
-    const fn program(self) -> &'static str {
+    pub(crate) const fn program(self) -> &'static str {
         match self {
             Self::Cargo | Self::CargoNightly => "cargo",
             Self::Rustfmt => "rustfmt",
@@ -112,6 +113,7 @@ impl Tool {
             Self::Rustup => "rustup",
             Self::Docker => "docker",
             Self::Timeout => TIMEOUT_PROGRAM,
+            Self::WorkerShell => "/bin/sh",
         }
     }
 

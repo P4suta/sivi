@@ -35,6 +35,31 @@ const DOCKER_MARKER: &str = "/.dockerenv";
 const DOCKER_NOT_STARTED: &str = "0001-01-01T00:00:00Z";
 const CGROUP_CPU: &str = "/sys/fs/cgroup/cpu.max";
 const CGROUP_MEMORY: &str = "/sys/fs/cgroup/memory.max";
+const CGROUP_EVENTS: &str = "/sys/fs/cgroup/memory.events";
+const CHILD_OOM: i32 = 200;
+/// A verifier can report success even after the kernel kills one of its children.
+const CHECK_MEMORY: &str = r#"
+marker=$1
+events=$2
+shift 2
+"$@"
+status=$?
+[ -r "$events" ] || exit 125
+seen=
+while read -r key count extra
+do
+    [ "$key" = oom_kill ] || continue
+    [ -z "$seen$extra" ] || exit 125
+    case "$count" in
+        ''|*[!0-9]*) exit 125 ;;
+    esac
+    seen=$count
+done < "$events" || exit 125
+[ -n "$seen" ] || exit 125
+[ "$seen" = 0 ] || exit "$marker"
+[ "$status" != "$marker" ] || exit 125
+exit "$status"
+"#;
 const CGROUP_SWAP: &str = "/sys/fs/cgroup/memory.swap.max";
 const CGROUP_PIDS: &str = "/sys/fs/cgroup/pids.max";
 const BOUNDARY_OUTPUT: &str = "/out/boundary-evidence";
@@ -583,7 +608,7 @@ impl<'a> Campaign<'a> {
         let result = finish(monitored, stopped).and_then(|()| {
             if !completed(&after.state) {
                 return Err(anyhow::Error::new(Incomplete {
-                    oom: after.state.oom_killed,
+                    oom: after.state.oom_killed || after.state.exit_code == CHILD_OOM,
                     exit: after.state.exit_code,
                 })
                 .context(format!(
@@ -662,6 +687,7 @@ impl<'a> Campaign<'a> {
             "memory_swap": after.host_config.memory_swap, "processes": after.host_config.pids_limit,
             "role": after.config.labels.get("org.sivi.verification"),
             "exit_code": after.state.exit_code, "oom_killed": after.state.oom_killed,
+            "child_oom": after.state.exit_code == CHILD_OOM,
             "error": after.state.error, "started_at": after.state.started_at,
             "log_exit_code": logs.status.code(),
             "elapsed_seconds": self.started.elapsed().as_secs()
@@ -823,6 +849,17 @@ fn timed_arguments(image: &str, arguments: &[OsString], deadline: &str) -> Resul
     result.extend_from_slice(options);
     result.push(image.into());
     result.extend(["--kill-after=10s", deadline].map(OsString::from));
+    result.extend(
+        [
+            Tool::WorkerShell.program(),
+            "-c",
+            CHECK_MEMORY,
+            "sivi-worker",
+        ]
+        .map(OsString::from),
+    );
+    result.push(CHILD_OOM.to_string().into());
+    result.push(CGROUP_EVENTS.into());
     result.extend_from_slice(
         arguments
             .get(image_index.saturating_add(1)..)
@@ -1378,6 +1415,8 @@ mod tests {
             ["--cpus", "2"],
             ["--pids-limit", "256"],
             ["--log-driver", "local"],
+            ["/bin/sh", "-c"],
+            ["/sys/fs/cgroup/memory.events", "false"],
         ] {
             assert!(
                 output
@@ -1391,6 +1430,41 @@ mod tests {
         unbounded.insert(4, "--memory=0".into());
         create_arguments("image", &unbounded).unwrap_err();
         create_arguments("missing", &input).unwrap_err();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_memory_kill_overrides_a_successful_exit() {
+        use crate::tool::Tool;
+        let tmp = tempfile::tempdir().unwrap();
+        let events = tmp.path().join("memory events");
+        let guard = |text: &str, exit: i32| {
+            crate::fs::write(&events, text.as_bytes()).unwrap();
+            Tool::WorkerShell
+                .command(tmp.path())
+                .args(["-c", super::CHECK_MEMORY, "guard"])
+                .arg(super::CHILD_OOM.to_string())
+                .arg(&events)
+                .args(["/bin/sh", "-c", r#"exit "$1""#, "child"])
+                .arg(exit.to_string())
+                .status()
+                .unwrap()
+                .code()
+                .unwrap()
+        };
+        for exit in [0, 1, 42, 124, 137] {
+            assert_eq!(guard("oom_kill 0\n", exit), exit);
+            assert_eq!(guard("low 0\noom_kill 1\n", exit), super::CHILD_OOM);
+        }
+        for text in [
+            "oom 1\n",
+            "oom_kill -1\n",
+            "oom_kill 0 1\n",
+            "oom_kill 1\noom_kill 0\n",
+        ] {
+            assert_eq!(guard(text, 0), 125);
+        }
+        assert_eq!(guard("oom_kill 0\n", super::CHILD_OOM), 125);
     }
 
     #[test]
