@@ -1171,6 +1171,10 @@ mod tests {
         let workflow = include_str!("../../.github/workflows/release-check.yml");
         assert!(workflow.contains("target/proofs/containers/"));
         assert!(workflow.contains("target/proofs/container-build/*.log"));
+        for report in ["mutants.json", "outcomes.json"] {
+            let path = format!("target/proofs/jobs/**/mutants.out/{report}");
+            assert!(workflow.lines().any(|line| line.trim() == path));
+        }
         assert!(!workflow.contains("target/proofs/receipts/"));
         for line in workflow.lines() {
             let Some(path) = line.trim().strip_prefix("target/proofs/jobs/") else {
