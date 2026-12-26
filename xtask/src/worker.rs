@@ -7,6 +7,8 @@ pub const MEMORY_BYTES: i64 = 4_294_967_296;
 pub const PROCESS_LIMIT: i64 = 256;
 const CPU_COUNT: i64 = 2;
 const FIRST_RESERVED_EXIT: i32 = 124;
+const VERIFIER_FAILURE: u8 = 1;
+const INCOMPLETE_RESULTS: u8 = 125;
 
 pub(crate) const PREPARATION_LIMIT: Duration = Duration::from_mins(20);
 
@@ -82,6 +84,16 @@ pub(crate) fn refusal(reason: String) -> anyhow::Error {
     anyhow::Error::msg(Refusal(reason))
 }
 
+/// A mutation worker reserves an incomplete exit for errors outside the test verdict.
+#[must_use]
+pub fn failure_code(step: &str, error: &anyhow::Error) -> u8 {
+    if step == Verifier::Mutants.name() && !error.is::<Refusal>() {
+        INCOMPLETE_RESULTS
+    } else {
+        VERIFIER_FAILURE
+    }
+}
+
 pub(crate) enum Verdict {
     Held,
     Refused(anyhow::Error),
@@ -148,6 +160,19 @@ impl Limits {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn incomplete_mutation_results_stop_the_campaign() {
+        use super::{Verifier, completed, failure_code, refusal};
+        let missing = anyhow::anyhow!("missing mutation results").context("run the tests");
+        let missed = refusal("a mutant survived".into()).context("run the tests");
+        for step in Verifier::ALL {
+            assert_eq!(failure_code(step.name(), &missed), 1);
+            let code = failure_code(step.name(), &missing);
+            assert_ne!(code, 0);
+            assert_eq!(completed(i32::from(code), false), step != Verifier::Mutants);
+        }
+    }
+
     #[test]
     fn preparation_cannot_consume_or_extend_a_verifier_budget() {
         use super::{Verifier, run_deadline};

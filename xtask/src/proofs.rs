@@ -44,7 +44,6 @@ const MIRI_PROFILE: &str = "miri";
 const MUTANTS_OUTPUT: &str = "target/proofs/mutants";
 /// The crates the mutation campaign runs over, each judged by its own tests alone.
 const MUTANT_PACKAGES: [&str; 3] = ["sivi-core", "sivi-markdown", "sivi-theme"];
-const CORE_PACKAGE: &str = "sivi-core";
 const FIXTURE_OUTPUT: &str = "target/proofs/fixtures";
 
 pub use crate::worker::Verifier as Step;
@@ -640,7 +639,7 @@ pub struct Outcomes {
     pub timeout: u64,
     pub unviable: u64,
     /// Every run of the campaign, including the baseline, under the key cargo-mutants writes.
-    #[serde(default, rename = "outcomes")]
+    #[serde(rename = "outcomes")]
     pub runs: Vec<Run>,
 }
 
@@ -665,8 +664,92 @@ pub struct Mutant {
 
 const TIMEOUT_SUMMARY: &str = "Timeout";
 const MISSED_SUMMARY: &str = "MissedMutant";
+const MISSED_EXIT: i32 = 2;
 
 impl Outcomes {
+    fn finished(bytes: &[u8], exit: i32) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Report {
+            cargo_mutants_version: String,
+            end_time: String,
+            success: u64,
+            #[serde(flatten)]
+            counts: Outcomes,
+        }
+
+        let report: Report =
+            serde_json::from_slice(bytes).context("parse the mutation outcomes")?;
+        ensure!(
+            report.cargo_mutants_version == MUTANTS_VERSION
+                && !report.end_time.trim().is_empty()
+                && report.success == 0,
+            "expected a finished test run from cargo-mutants {MUTANTS_VERSION}"
+        );
+        let counts = report.counts;
+        ensure!(
+            counts.timeout == 0,
+            "mutants timed out: {:?}",
+            counts.named(TIMEOUT_SUMMARY)
+        );
+        let expected = if counts.missed > 0 { MISSED_EXIT } else { 0 };
+        ensure!(
+            exit == expected,
+            "cargo-mutants exited with {exit} but its results require {expected}"
+        );
+        Ok(counts)
+    }
+
+    fn account_for(&self, selected: &[Mutant]) -> Result<()> {
+        let mut pending = std::collections::BTreeSet::new();
+        for mutant in selected {
+            ensure!(
+                !mutant.name.is_empty() && pending.insert(&mutant.name),
+                "missing or duplicate mutant name: {}",
+                mutant.name
+            );
+        }
+        ensure!(
+            !pending.is_empty() && self.total_mutants == u64::try_from(pending.len())?,
+            "the mutation count differs from the selection or the selection is empty"
+        );
+        let Some((baseline, runs)) = self.runs.split_first() else {
+            bail!("missing mutation baseline");
+        };
+        ensure!(
+            baseline.scenario == Scenario::Baseline && baseline.summary == "Success",
+            "the mutation baseline did not pass"
+        );
+        for run in runs {
+            let Scenario::Mutant(mutant) = &run.scenario else {
+                bail!("duplicate mutation baseline");
+            };
+            ensure!(
+                pending.remove(&mutant.name),
+                "unexpected or repeated mutant: {}",
+                mutant.name
+            );
+            ensure!(
+                matches!(
+                    run.summary.as_str(),
+                    "CaughtMutant" | MISSED_SUMMARY | TIMEOUT_SUMMARY | "Unviable"
+                ),
+                "unknown mutation outcome: {}",
+                run.summary
+            );
+        }
+        ensure!(pending.is_empty(), "missing mutation outcomes: {pending:?}");
+        for (summary, count) in [
+            ("CaughtMutant", self.caught),
+            (MISSED_SUMMARY, self.missed),
+            (TIMEOUT_SUMMARY, self.timeout),
+            ("Unviable", self.unviable),
+        ] {
+            let observed = runs.iter().filter(|run| run.summary == summary).count();
+            ensure!(u64::try_from(observed)? == count, "wrong {summary} count");
+        }
+        Ok(())
+    }
+
     /// The names of the mutants whose outcome is `summary`.
     #[must_use]
     pub fn named(&self, summary: &str) -> Vec<String> {
@@ -700,13 +783,13 @@ fn campaign(
         command.args(["--package", package, "--test-package", package]);
     }
     command.arg("--output").arg(output);
-    tool::status(&mut command, "cargo mutants")?;
-    let path = output.join("mutants.out/outcomes.json");
-    if !fs::is_file(&path)? {
-        return Ok(Outcomes::NONE);
-    }
-    let bytes = fs::read(&path)?;
-    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+    let exit = tool::exit_code(&mut command, "cargo mutants")?;
+    let reports = output.join("mutants.out");
+    let listed: Vec<Mutant> = serde_json::from_slice(&fs::read(&reports.join("mutants.json"))?)
+        .context("parse the selected mutants")?;
+    let outcomes = Outcomes::finished(&fs::read(&reports.join("outcomes.json"))?, exit)?;
+    outcomes.account_for(&listed)?;
+    Ok(outcomes)
 }
 
 impl Outcomes {
@@ -727,9 +810,23 @@ pub const fn within(count: u64, ceiling: u64) -> bool {
     count <= ceiling
 }
 
+fn campaign_summary(package: &str, outcomes: &Outcomes) -> String {
+    format!(
+        "{package}: {} selected, {} caught, {} missed, {} timed out, {} unviable",
+        outcomes.total_mutants,
+        outcomes.caught,
+        outcomes.missed,
+        outcomes.timeout,
+        outcomes.unviable
+    )
+}
+
 /// What a campaign over `package` leaves to fix, with its counts when anything does.
 fn package_findings(package: &str, outcomes: &Outcomes) -> Vec<String> {
     let mut findings = Vec::new();
+    if outcomes.total_mutants <= outcomes.unviable {
+        findings.push(format!("{package}: no viable mutants reached the tests"));
+    }
     if !within(outcomes.missed, MISSED_CEILING) {
         findings.extend(
             outcomes.named(MISSED_SUMMARY).iter().map(|mutant| {
@@ -745,10 +842,7 @@ fn package_findings(package: &str, outcomes: &Outcomes) -> Vec<String> {
         }));
     }
     if !findings.is_empty() {
-        findings.push(format!(
-            "{package}: {} missed, {} timed out, {} of {} caught",
-            outcomes.missed, outcomes.timeout, outcomes.caught, outcomes.total_mutants
-        ));
+        findings.push(campaign_summary(package, outcomes));
     }
     findings
 }
@@ -767,21 +861,12 @@ fn verify_mutants(root: &Path) -> Result<()> {
             Some(package),
             &root.join(MUTANTS_OUTPUT).join(package),
         )?;
-        if package == CORE_PACKAGE && discover(root)?.is_empty() && outcomes.total_mutants == 0 {
-            eprintln!("mutants: the core defines no rule module yet, so only the fixture runs");
-            continue;
+        let package_results = package_findings(package, &outcomes);
+        if package_results.is_empty() {
+            eprintln!("{}", campaign_summary(package, &outcomes));
         }
-        ensure!(
-            outcomes.total_mutants > 0,
-            "the mutation campaign over {package} found nothing to mutate"
-        );
-        findings.extend(package_findings(package, &outcomes));
+        findings.extend(package_results);
     }
-    ensure!(
-        findings.is_empty(),
-        "the mutation campaign is not clean; see {MUTANTS_OUTPUT}:\n{}",
-        findings.join("\n")
-    );
     let fixture = campaign(
         root,
         Some(&root.join(MUTANTS_FIXTURE).join("Cargo.toml")),
@@ -790,7 +875,14 @@ fn verify_mutants(root: &Path) -> Result<()> {
     )?;
     ensure!(
         fixture.missed >= 1,
-        "the mutation fixture whose test asserts nothing caught every mutant; the gate cannot show it fails"
+        crate::worker::refusal("the negative fixture left no missed mutant".into())
+    );
+    ensure!(
+        findings.is_empty(),
+        crate::worker::refusal(format!(
+            "mutation failures in {MUTANTS_OUTPUT}:\n{}",
+            findings.join("\n")
+        ))
     );
     Ok(())
 }
@@ -911,6 +1003,118 @@ mod tests {
         TIMEOUT_SUMMARY, check_negative, check_positive, inventory_findings,
     };
 
+    fn complete_campaign() -> Outcomes {
+        serde_json::from_str(
+            r#"{"total_mutants":4,"missed":1,"caught":1,"timeout":1,"unviable":1,"outcomes":[
+                {"scenario":"Baseline","summary":"Success"},
+                {"scenario":{"Mutant":{"name":"b"}},"summary":"CaughtMutant"},
+                {"scenario":{"Mutant":{"name":"a"}},"summary":"MissedMutant"},
+                {"scenario":{"Mutant":{"name":"c"}},"summary":"Timeout"},
+                {"scenario":{"Mutant":{"name":"d"}},"summary":"Unviable"}
+            ]}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn only_a_finished_mutation_report_explains_the_exit_code() {
+        use serde_json::json;
+        let mut report = json!({
+            "cargo_mutants_version": super::MUTANTS_VERSION,
+            "end_time": "2026-12-26T12:00:00Z",
+            "total_mutants": 1, "missed": 0, "caught": 1, "timeout": 0,
+            "unviable": 0, "success": 0,
+            "outcomes": [
+                {"scenario": "Baseline", "summary": "Success"},
+                {"scenario": {"Mutant": {"name": "a"}}, "summary": "CaughtMutant"}
+            ]
+        });
+        let accepts = |data: &serde_json::Value, code| {
+            Outcomes::finished(&serde_json::to_vec(data).unwrap(), code).is_ok()
+        };
+        for code in -1..=255 {
+            assert_eq!(accepts(&report, code), code == 0);
+        }
+        for (field, value) in [
+            ("end_time", json!(null)),
+            ("end_time", json!("")),
+            ("success", json!(1)),
+            ("cargo_mutants_version", json!("unknown")),
+            ("outcomes", json!(null)),
+        ] {
+            let mut bad = report.clone();
+            bad[field] = value;
+            assert!(!accepts(&bad, 0));
+        }
+        report["caught"] = json!(0);
+        report["missed"] = json!(1);
+        report["outcomes"][1]["summary"] = json!(MISSED_SUMMARY);
+        for code in -1..=255 {
+            assert_eq!(accepts(&report, code), code == 2);
+        }
+        report["timeout"] = json!(1);
+        for code in -1..=255 {
+            assert!(!accepts(&report, code));
+        }
+    }
+
+    #[test]
+    fn a_completed_campaign_accounts_for_the_whole_selection() {
+        let selected = ["a", "b", "c", "d"].map(|name| super::Mutant { name: name.into() });
+        let complete = complete_campaign();
+        complete.account_for(&selected).unwrap();
+        assert!(complete.account_for(&[]).is_err());
+        assert!(complete.account_for(&selected[..3]).is_err());
+        let mut duplicate = selected.clone();
+        duplicate[0] = duplicate[1].clone();
+        assert!(complete.account_for(&duplicate).is_err());
+        for index in 0..complete.runs.len() {
+            let mut partial = complete.clone();
+            partial.runs.remove(index);
+            assert!(partial.account_for(&selected).is_err());
+            let mut repeated = complete.clone();
+            repeated.runs.push(repeated.runs[index].clone());
+            assert!(repeated.account_for(&selected).is_err());
+            let mut failed = complete.clone();
+            failed.runs[index].summary = "Failure".into();
+            assert!(failed.account_for(&selected).is_err());
+        }
+        let mut other = complete.clone();
+        other.runs[2].scenario = other.runs[1].scenario.clone();
+        assert!(other.account_for(&selected).is_err());
+        let mut wrong = complete.clone();
+        wrong.runs[1].summary = MISSED_SUMMARY.into();
+        assert!(wrong.account_for(&selected).is_err());
+        wrong = complete;
+        wrong.total_mutants = u64::MAX;
+        assert!(wrong.account_for(&selected).is_err());
+    }
+
+    #[test]
+    fn a_package_must_exercise_viable_mutants() {
+        let mut results = complete_campaign();
+        let findings = |outcomes: &Outcomes| super::package_findings("sivi-core", outcomes);
+        let report = findings(&results);
+        assert!(report.iter().any(|line| line.contains("1 unviable")));
+        assert!(report.iter().any(|line| line.contains("`a` survived")));
+        assert!(report.iter().any(|line| line.contains("`c`")));
+        results
+            .runs
+            .retain(|run| !matches!(run.summary.as_str(), MISSED_SUMMARY | TIMEOUT_SUMMARY));
+        results.missed = 0;
+        results.timeout = 0;
+        results.total_mutants = 2;
+        assert_eq!(findings(&results), Vec::<String>::new());
+        results.runs.retain(|run| run.summary != "CaughtMutant");
+        results.caught = 0;
+        results.total_mutants = 1;
+        assert!(
+            findings(&results)
+                .iter()
+                .any(|line| line.contains("no viable"))
+        );
+    }
+
     #[test]
     fn the_outcomes_name_the_mutants_behind_each_count() {
         let outcomes: Outcomes = serde_json::from_str(
@@ -967,6 +1171,10 @@ mod tests {
         let workflow = include_str!("../../.github/workflows/release-check.yml");
         assert!(workflow.contains("target/proofs/containers/"));
         assert!(workflow.contains("target/proofs/container-build/*.log"));
+        for report in ["mutants.json", "outcomes.json"] {
+            let path = format!("target/proofs/jobs/**/mutants.out/{report}");
+            assert!(workflow.lines().any(|line| line.trim() == path));
+        }
         assert!(!workflow.contains("target/proofs/receipts/"));
         for line in workflow.lines() {
             let Some(path) = line.trim().strip_prefix("target/proofs/jobs/") else {

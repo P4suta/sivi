@@ -80,6 +80,8 @@ jobs:
             target/proofs/containers/
             target/proofs/container-build/*.log
             target/proofs/jobs/**/kani/*.json
+            target/proofs/jobs/**/mutants.out/mutants.json
+            target/proofs/jobs/**/mutants.out/outcomes.json
             target/proofs/jobs/quint-*/**/*.json
           if-no-files-found: error
           retention-days: 5
