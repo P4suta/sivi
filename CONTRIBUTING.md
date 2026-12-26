@@ -25,7 +25,8 @@ A heavy check that has not run is unverified.
 
 Dispatch [Release check](.github/workflows/release-check.yml) for the exact candidate ref before publishing it.
 Leave `verifier` empty for the full check.
-The Linux acceptance job runs `just release-check`: the fast gate, the newest advisories, and the complete `just proofs` inventory, including mutation testing.
+The Linux jobs run the fast gate, the newest advisories, a container check, and one job for each verifier.
+The verifier jobs finish even when another verifier fails.
 The workflow also runs native tests on `macos-26` and `windows-2025`.
 `release-success` requires every candidate job to succeed.
 The workflow publishes nothing, and a failed or inconclusive check blocks release acceptance.
@@ -40,7 +41,8 @@ To inspect one verifier on GitHub, dispatch [Release check](.github/workflows/re
 For example, run `gh workflow run release-check.yml --ref BRANCH -f verifier=quint`.
 Read the result of the selected verifier job.
 The workflow skips native tests, and `release-success` fails because the run covers only one verifier.
-The focused job stops after 20 minutes.
+Choose `self-check` to exercise the container limits alone.
+Use `just proofs --plan` to see how much time each verifier gets after image preparation.
 
 Use `just proofs`, `just proofs --only STEP`, `just mutants`, and `just fuzz TARGET RUNS` when their results guide development.
 These commands are outside the push and pull-request gates.
@@ -57,10 +59,13 @@ mise x -- just mutants
 mise x -- just fuzz deck_scanner 20000
 ```
 
-The runner limits image preparation and verification to one campaign, two CPUs, four GiB of memory, no swap, and 256 processes and threads.
+The runner reserves one campaign per Docker engine.
+It limits builds and workers to two CPUs, four GiB of memory, no swap, and 256 processes and threads.
+The campaign records each refusal and runs the remaining verifiers.
+An incomplete worker stops the campaign.
 The source stays read-only, the verification network is disabled, and each job owns its writable output.
 A resource stop is inconclusive and supplies no passing evidence.
-On a personal development machine, don't run Kani, Verus, Miri, cargo-fuzz, cargo-mutants, Z3, or another protected verifier natively.
+On a personal development machine, run the verifiers through the project commands.
 The [container runner](docs/adr/bounded-container-verification.md) limits memory use during verification.
 Use `just proofs --only STEP --plan` to check a verifier name without starting a container.
 Use `just proofs --status` to inspect reservations and `just proofs --cleanup ID` to recover an interrupted campaign by its full reservation ID.
