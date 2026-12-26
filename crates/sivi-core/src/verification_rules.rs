@@ -151,7 +151,7 @@ mod proofs {
 
 #[cfg(test)]
 mod tests {
-    use super::{CPU_NANOS, Limits, MEMORY_BYTES, PROCESS_LIMIT, Verifier};
+    use super::Verifier;
 
     #[test]
     fn only_verifier_names_select_a_verifier() {
@@ -192,92 +192,5 @@ mod tests {
         ] {
             assert!(!completed(exit, false, false));
         }
-    }
-
-    #[test]
-    fn the_standard_budget_and_a_smaller_budget_are_admitted() {
-        assert!(Limits::STANDARD.bounded());
-        assert!(
-            Limits {
-                cpu_nanos: 1,
-                memory: 1,
-                memory_swap: 1,
-                processes: 1,
-                ..Limits::STANDARD
-            }
-            .bounded()
-        );
-        assert!(
-            Limits {
-                cpu_nanos: 0,
-                cpu_quota: 200_000,
-                cpu_period: 100_000,
-                ..Limits::STANDARD
-            }
-            .bounded()
-        );
-    }
-
-    #[test]
-    fn each_missing_or_excessive_limit_is_refused() {
-        assert!(
-            !Limits {
-                cpu_quota: 1,
-                ..Limits::STANDARD
-            }
-            .bounded()
-        );
-        assert!(
-            !Limits {
-                cpu_period: 1,
-                ..Limits::STANDARD
-            }
-            .bounded()
-        );
-        for value in [i64::MIN, -1, 0, CPU_NANOS + 1, i64::MAX] {
-            assert!(
-                !Limits {
-                    cpu_nanos: value,
-                    ..Limits::STANDARD
-                }
-                .bounded()
-            );
-        }
-        for value in [i64::MIN, -1, 0, MEMORY_BYTES + 1, i64::MAX] {
-            assert!(
-                !Limits {
-                    memory: value,
-                    ..Limits::STANDARD
-                }
-                .bounded()
-            );
-        }
-        for value in [i64::MIN, -1, 0, PROCESS_LIMIT + 1, i64::MAX] {
-            assert!(
-                !Limits {
-                    processes: value,
-                    ..Limits::STANDARD
-                }
-                .bounded()
-            );
-        }
-        for value in [i64::MIN, -1, 0, MEMORY_BYTES + 1, i64::MAX] {
-            assert!(
-                !Limits {
-                    memory_swap: value,
-                    ..Limits::STANDARD
-                }
-                .bounded()
-            );
-        }
-        assert!(
-            !Limits {
-                cpu_nanos: 0,
-                cpu_quota: 300_000,
-                cpu_period: 100_000,
-                ..Limits::STANDARD
-            }
-            .bounded()
-        );
     }
 }

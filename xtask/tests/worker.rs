@@ -97,6 +97,7 @@ fn each_missing_or_excessive_limit_is_refused() {
     for (cpu_nanos, cpu_quota, cpu_period) in [
         (CPU_NANOS, 1, 0),
         (CPU_NANOS, 0, 1),
+        (0, 200_001, 100_000),
         (0, 300_000, 100_000),
         (0, 1, i64::MAX),
     ] {
