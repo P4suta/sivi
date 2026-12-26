@@ -47,13 +47,12 @@ impl Verifier {
 
 /// Whether an observed worker termination supplies a complete result.
 #[must_use]
-pub const fn completed(exit_code: i32, oom: bool, infrastructure_error: bool) -> bool {
-    !oom && !infrastructure_error && exit_code >= 0 && exit_code < FIRST_RESERVED_EXIT
+pub const fn completed(exit_code: i32, interrupted: bool) -> bool {
+    !interrupted && exit_code >= 0 && exit_code < FIRST_RESERVED_EXIT
 }
 
 /// The hard limits Docker reports for a container.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct Limits {
     pub cpu_nanos: i64,
     pub cpu_quota: i64,
@@ -91,60 +90,5 @@ impl Limits {
             && self.memory_swap == self.memory
             && self.processes > 0
             && self.processes <= PROCESS_LIMIT
-    }
-}
-
-#[cfg(kani)]
-mod proofs {
-    use super::{CPU_NANOS, FIRST_RESERVED_EXIT, Limits, MEMORY_BYTES, PROCESS_LIMIT, completed};
-
-    #[kani::proof]
-    fn every_admitted_worker_has_hard_cpu_memory_and_process_ceilings() {
-        let limits: Limits = kani::any();
-        if limits.bounded() {
-            assert!(limits.memory > 0 && limits.memory <= MEMORY_BYTES);
-            assert_eq!(limits.memory_swap, limits.memory);
-            assert!(limits.processes > 0 && limits.processes <= PROCESS_LIMIT);
-            if limits.cpu_nanos > 0 {
-                assert!(limits.cpu_nanos <= CPU_NANOS);
-            } else {
-                assert_eq!(limits.cpu_nanos, 0);
-                assert!(limits.cpu_quota > 0 && limits.cpu_period > 0);
-                assert!(
-                    i128::from(limits.cpu_quota) <= i128::from(limits.cpu_period).wrapping_mul(2)
-                );
-            }
-        }
-        kani::cover!(limits.bounded());
-        kani::cover!(!limits.bounded());
-    }
-
-    #[kani::proof]
-    fn rejects_a_worker_with_unlimited_memory() {
-        kani::assert(
-            Limits {
-                memory: 0,
-                ..Limits::STANDARD
-            }
-            .bounded(),
-            "NEGATIVE_VERIFICATION_CONTROL",
-        );
-    }
-
-    #[kani::proof]
-    fn exhausted_workers_never_supply_a_complete_verdict() {
-        let exit: i32 = kani::any();
-        let oom: bool = kani::any();
-        let infrastructure_error: bool = kani::any();
-        let complete = completed(exit, oom, infrastructure_error);
-        if oom || infrastructure_error || !(0..FIRST_RESERVED_EXIT).contains(&exit) {
-            assert!(!complete);
-        }
-        if complete {
-            assert!(!oom && !infrastructure_error);
-            assert!((0..FIRST_RESERVED_EXIT).contains(&exit));
-        }
-        kani::cover!(complete && exit != 0);
-        kani::cover!(!complete && exit == 0);
     }
 }

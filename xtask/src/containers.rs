@@ -111,8 +111,10 @@ struct State {
 fn completed(state: &State) -> bool {
     worker::completed(
         state.exit_code,
-        state.oom_killed,
-        state.running || !state.error.is_empty() || state.started_at == DOCKER_NOT_STARTED,
+        state.oom_killed
+            || state.running
+            || !state.error.is_empty()
+            || state.started_at == DOCKER_NOT_STARTED,
     )
 }
 

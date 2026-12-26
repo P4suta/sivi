@@ -21,7 +21,7 @@ pub mod report;
 pub mod structure;
 pub mod tool;
 pub mod verus;
-pub use sivi_core::verification_rules as worker;
+pub mod worker;
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -43,4 +43,16 @@ pub fn root() -> Result<PathBuf> {
 #[must_use]
 pub fn portable(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_compiler_exports_no_verification_policy() {
+        let root = crate::root().unwrap();
+        let core = root.join(crate::structure::CORE).join("src");
+        assert!(!crate::fs::is_file(&core.join("verification_rules.rs")).unwrap());
+        assert!(crate::fs::is_file(&root.join("xtask/src/worker.rs")).unwrap());
+        assert!(crate::worker::Limits::STANDARD.bounded());
+    }
 }
