@@ -7,6 +7,7 @@
 use crate::containers::{Campaign, Output};
 use crate::fs;
 use crate::obligations::{self, Obligation, QuintModel};
+use crate::worker::refusal;
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::ffi::OsString;
@@ -115,6 +116,18 @@ pub fn run_arguments(session: Session<'_>, arguments: &[&str]) -> Vec<OsString> 
     program_arguments(session, "quint", arguments)
 }
 
+fn require_states(report: &str, expected: u64, main: &str) -> Result<()> {
+    let found = distinct_states(report)?.context("the model checker reported no state count")?;
+    ensure!(
+        found == expected,
+        refusal(format!(
+            "the model checker found {found} distinct states of {main}, but {} records {expected}",
+            obligations::MANIFEST
+        ))
+    );
+    Ok(())
+}
+
 /// The distinct states the model checker reports in `report`, or `None` when it reported none.
 ///
 /// # Errors
@@ -199,9 +212,11 @@ impl Session<'_> {
         let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
         ensure!(
             ran.status.success(),
-            "{what} failed: {}\n{stdout}{}",
-            ran.status,
-            String::from_utf8_lossy(&ran.stderr)
+            refusal(format!(
+                "{what} failed: {}\n{stdout}{}",
+                ran.status,
+                String::from_utf8_lossy(&ran.stderr)
+            ))
         );
         Ok(stdout)
     }
@@ -241,22 +256,24 @@ impl Session<'_> {
         }
         let checked = self.tlc(campaign, model, (&quint.main, &quint.invariant))?;
         let report = String::from_utf8_lossy(&checked.stdout);
-        let found = distinct_states(&report)?;
         ensure!(
-            checked.status.success() && found == Some(quint.distinct_states),
-            "the model checker found {found:?} distinct states of {} and ended with {}, while {} records {}; review the model change, then record the new count:\n{report}",
-            quint.main,
-            checked.status,
-            obligations::MANIFEST,
-            quint.distinct_states
+            checked.status.success(),
+            refusal(format!(
+                "model checker failed for {}: {}\n{report}{}",
+                quint.main,
+                checked.status,
+                String::from_utf8_lossy(&checked.stderr)
+            ))
         );
+        require_states(&report, quint.distinct_states, &quint.main)?;
         let probed = self.tlc(campaign, model, (&quint.probe, &quint.invariant))?;
         ensure!(
             !probed.status.success()
                 && String::from_utf8_lossy(&probed.stderr).contains("found a counterexample"),
-            "the model checker found no violation of {} in {}, so nothing shows the check can fail",
-            quint.invariant,
-            quint.probe
+            refusal(format!(
+                "the model checker found no violation of {} in {}, so nothing shows the check can fail",
+                quint.invariant, quint.probe
+            ))
         );
         Ok(())
     }
@@ -292,9 +309,10 @@ impl Session<'_> {
             let count = witnessed(&report, name)?;
             ensure!(
                 count.is_some_and(|count| count > 0),
-                "no trace of {} at seed {} witnessed {name}: {count:?}",
-                quint.main,
-                quint.seed
+                refusal(format!(
+                    "no trace of {} at seed {} witnessed {name}: {count:?}",
+                    quint.main, quint.seed
+                ))
             );
         }
         Ok(())
@@ -352,9 +370,10 @@ impl Session<'_> {
         let probed = self.quint(campaign, &violated)?;
         ensure!(
             !probed.status.success(),
-            "the probe {} broke no invariant in {PROBE_SAMPLES} runs at seed {}",
-            quint.probe,
-            quint.seed
+            refusal(format!(
+                "the probe {} broke no invariant in {PROBE_SAMPLES} runs at seed {}",
+                quint.probe, quint.seed
+            ))
         );
         Ok(())
     }
@@ -377,12 +396,16 @@ impl Session<'_> {
                 .with_context(|| format!("Quint wrote no trace {name}"))?;
             ensure!(
                 fs::is_file(&committed)?,
-                "the trace {TRACES}/{name} is not committed; run `cargo xtask gen --traces` and review it"
+                refusal(format!(
+                    "the trace {TRACES}/{name} is not committed; run `cargo xtask gen --traces` and review it"
+                ))
             );
             ensure!(
                 states(&fs::read_to_string(&committed)?)? == states(&fresh)?,
-                "{TRACES}/{name} differs from the trace Quint writes at seed {}; run `cargo xtask gen --traces` and review the change",
-                quint.seed
+                refusal(format!(
+                    "{TRACES}/{name} differs from the trace Quint writes at seed {}; run `cargo xtask gen --traces` and review the change",
+                    quint.seed
+                ))
             );
         }
         Ok(())
@@ -552,6 +575,16 @@ mod tests {
             states(std::str::from_utf8(text).unwrap()).unwrap()
         );
         assert_eq!(settled(&once).unwrap(), once);
+    }
+
+    #[test]
+    fn a_wrong_state_count_is_a_refusal_and_an_absent_report_is_incomplete() {
+        use crate::worker::Verdict;
+        let report = "8 states generated, 7 distinct states found, 0 states left on queue.";
+        let verdict = |text, count| Verdict::from(super::require_states(text, count, "binder"));
+        assert!(matches!(verdict(report, 7), Verdict::Held));
+        assert!(matches!(verdict(report, 6), Verdict::Refused(_)));
+        assert!(matches!(verdict("", 7), Verdict::Incomplete(_)));
     }
 
     #[test]
