@@ -16,7 +16,7 @@ Limit rootless BuildKit and workers to two processors, four GiB of memory, no sw
 Check cgroup limits before verification.
 Workers read immutable sources without network access.
 
-Bound the whole campaign.
+The [budget decision](one-budget-per-verifier.md) gives image preparation and each verifier separate deadlines.
 Exhaustion, cancellation, and infrastructure failures leave incomplete evidence.
 Keep logs and container identities, and hold the reservation until cleanup succeeds.
 
