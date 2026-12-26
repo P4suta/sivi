@@ -983,10 +983,29 @@ mod tests {
         let workflow = include_str!("../../.github/workflows/release-check.yml");
         let (jobs, gate) = workflow.split_once("\n  release-success:").unwrap();
         let (linux, native) = jobs.split_once("\n  test:").unwrap();
-        assert!(linux.contains("if: inputs.verifier != ''"));
-        assert!(linux.contains(r#"cargo xtask proofs --only "$VERIFIER""#));
-        assert!(linux.contains("if: inputs.verifier == ''"));
+        assert!(gate.contains("needs: [gate, proofs, self-check, test]"));
+        let (fast, workers) = linux.split_once("\n  proofs:").unwrap();
+        let (proofs, boundary) = workers.split_once("\n  self-check:").unwrap();
+        assert!(fast.contains("if: inputs.verifier == ''"));
+        assert!(fast.contains("cargo xtask check"));
+        assert!(fast.contains("cargo xtask advisories"));
+        let all = serde_json::to_string(&Step::ALL.map(Step::name)).unwrap();
+        for required in [
+            "if: inputs.verifier != 'self-check'",
+            "fail-fast: false",
+            &format!("|| '{all}'"),
+            "format('[{0}]', toJSON(inputs.verifier))",
+            "VERIFIER: ${{ matrix.verifier }}",
+            r#"cargo xtask proofs --only "$VERIFIER""#,
+            "name: proof-${{ matrix.verifier }}",
+        ] {
+            assert!(proofs.contains(required), "{required}");
+        }
+        assert!(boundary.contains("inputs.verifier == '' || inputs.verifier == 'self-check'"));
+        assert!(boundary.contains("cargo xtask proofs --self-check"));
+        assert!(include_str!("../../justfile").contains("cargo xtask proofs --self-check"));
         assert!(native.contains("if: inputs.verifier == ''"));
+        assert!(gate.contains("all(. == \"success\")"));
         assert!(gate.contains("VERIFIER: ${{ inputs.verifier }}"));
         assert!(gate.contains(r#"test -z "$VERIFIER""#));
         for selection in ["", " ", "--plan", "quint --ci", "quint,miri"] {

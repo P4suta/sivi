@@ -24,10 +24,11 @@ push-check: trust
 advisories: trust
     mise x -- cargo xtask advisories
 
-# The fast gate, the newest advisories, and the complete proof inventory, run for a release candidate.
+# Check the release candidate, the container boundary, and every verifier.
 release-check: trust
     mise x -- cargo xtask check
     mise x -- cargo xtask advisories
+    mise x -- cargo xtask proofs --self-check
     mise x -- cargo xtask proofs
 
 # The pure core keeps its boundary and every crate keeps its place.
