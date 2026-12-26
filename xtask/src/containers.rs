@@ -7,7 +7,7 @@ pub(crate) use crate::worker::{PREPARATION_LIMIT, budget};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use sha2::Digest as _;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fmt;
 use std::fmt::Write as _;
@@ -246,7 +246,6 @@ pub struct Campaign<'a> {
     limit: Cell<Duration>,
     pending: Cell<Option<(Verifier, Duration)>>,
     clean: Cell<bool>,
-    evidence: RefCell<Vec<serde_json::Value>>,
 }
 
 impl<'a> Campaign<'a> {
@@ -323,7 +322,6 @@ impl<'a> Campaign<'a> {
                 limit: Cell::new(limit),
                 pending: Cell::new(None),
                 clean: Cell::new(true),
-                evidence: RefCell::new(Vec::new()),
             });
         }
         Ok(Self {
@@ -333,7 +331,6 @@ impl<'a> Campaign<'a> {
             limit: Cell::new(limit),
             pending: Cell::new(None),
             clean: Cell::new(true),
-            evidence: RefCell::new(Vec::new()),
         })
     }
 
@@ -371,12 +368,6 @@ impl<'a> Campaign<'a> {
             .as_secs()
             .max(1);
         Ok(format!("{seconds}s"))
-    }
-
-    /// The immutable container and image identities observed during this campaign.
-    #[must_use]
-    pub fn evidence(&self) -> Vec<serde_json::Value> {
-        self.evidence.borrow().clone()
     }
 
     /// Builds an image with a private, bounded `BuildKit` instance.
@@ -692,7 +683,6 @@ impl<'a> Campaign<'a> {
             "log_exit_code": logs.status.code(),
             "elapsed_seconds": self.started.elapsed().as_secs()
         }))?.as_slice())?;
-        self.evidence.borrow_mut().push(serde_json::json!({"container": after.id, "image": after.image, "evidence": crate::portable(&evidence)}));
         ensure!(
             logs.status.success()
                 || (!after.state.running && after.state.started_at == DOCKER_NOT_STARTED),
@@ -1013,7 +1003,6 @@ pub fn cleanup(root: &Path, identity: &str) -> Result<()> {
         limit: Cell::new(PREPARATION_LIMIT),
         pending: Cell::new(None),
         clean: Cell::new(false),
-        evidence: RefCell::new(Vec::new()),
     };
     let filter = format!("label=org.sivi.campaign={identity}");
     let members = tool::capture(

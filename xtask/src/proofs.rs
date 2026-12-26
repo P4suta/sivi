@@ -10,9 +10,6 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Where each verifier writes the receipt of its last run.
-pub const RECEIPTS: &str = "target/proofs/receipts";
-
 /// A crate whose one harness asserts a false claim, which the Kani gate must refuse.
 pub const KANI_FIXTURE: &str = "xtask/proofs/kani-negative";
 pub const KANI_FIXTURE_HARNESS: &str = "the_gate_refuses_a_false_claim";
@@ -798,33 +795,6 @@ fn verify_mutants(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn receipt(root: &Path, step: Step, plan: &Plan, campaign: &Campaign<'_>) -> Result<()> {
-    let version = match step {
-        Step::Kani => KANI_VERSION,
-        Step::Verus => verus::VERSION,
-        Step::Quint => crate::quint::QUINT_VERSION,
-        Step::Miri => tool::NIGHTLY,
-        Step::Fuzz => FUZZ_VERSION,
-        Step::Mutants => MUTANTS_VERSION,
-    };
-    let receipt = serde_json::json!({
-        "step": step.name(),
-        "version": version,
-        "inputs": containers::source_digest(root)?,
-        "image": match step {
-            Step::Quint => crate::quint::image(root)?,
-            Step::Kani | Step::Verus | Step::Miri | Step::Fuzz | Step::Mutants => containers::rust_image(root)?,
-        },
-        "target": "linux/amd64",
-        "limits": {"cpus": 2, "memory_bytes": 4_294_967_296_u64, "swap_bytes": 0, "pids": 256},
-        "result": "pass",
-        "selection": plan,
-        "containers": campaign.evidence(),
-    });
-    let path = root.join(RECEIPTS).join(format!("{}.json", step.name()));
-    fs::write(&path, serde_json::to_string_pretty(&receipt)?.as_bytes())
-}
-
 fn verify_native(root: &Path, step: Step) -> Result<()> {
     containers::require_worker()?;
     match step {
@@ -849,11 +819,6 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
     if options.plan {
         return Ok(());
     }
-    fs::remove_dir_all(&root.join(RECEIPTS))?;
-    fs::write(
-        &root.join(RECEIPTS).join("plan.json"),
-        &serde_json::to_vec_pretty(&plan)?,
-    )?;
     let campaign = Campaign::open(root)?;
     let result = (|| {
         for name in &plan.steps {
@@ -870,15 +835,10 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
                 containers::source_digest(root)? == plan.inputs,
                 "verification inputs changed during the campaign"
             );
-            receipt(root, step, &plan, &campaign)?;
         }
         Ok(())
     })();
-    containers::finish(result, campaign.close())?;
-    fs::write(
-        &root.join(RECEIPTS).join("complete.json"),
-        &serde_json::to_vec_pretty(&plan)?,
-    )
+    containers::finish(result, campaign.close())
 }
 
 /// The internal entry point accepts only a worker whose kernel limits were checked.
@@ -990,6 +950,9 @@ mod tests {
             }
         }
         let workflow = include_str!("../../.github/workflows/release-check.yml");
+        assert!(workflow.contains("target/proofs/containers/"));
+        assert!(workflow.contains("target/proofs/container-build/*.log"));
+        assert!(!workflow.contains("target/proofs/receipts/"));
         for line in workflow.lines() {
             let Some(path) = line.trim().strip_prefix("target/proofs/jobs/") else {
                 continue;
