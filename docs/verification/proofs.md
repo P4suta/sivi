@@ -21,6 +21,15 @@ A worker checks the [`oom_kill` counter](https://docs.kernel.org/admin-guide/cgr
 If the kernel killed a child process to reclaim memory, the verifier supplies no verdict.
 Read the [workflow runs](https://github.com/34dipity/sivi/actions/workflows/release-check.yml) for candidate results.
 
+The mutation worker reads [the selected mutants and the outcomes](https://github.com/sourcefrog/cargo-mutants/blob/v27.1.0/book/src/mutants-out.md) for each package and the fixture.
+It requires a passing baseline and one outcome for every selected mutant.
+The counts and [exit code](https://mutants.rs/exit-codes.html) must agree.
+A timeout, an unfinished report, or missing results stop the run.
+The package tests must catch at least one mutant and miss none.
+The summary counts mutants that failed to compile as unviable.
+The negative fixture must miss at least one mutant.
+The workflow keeps `mutants.json` and `outcomes.json` with the container logs.
+
 The `TLC` model checker must confirm `safe` in every reachable state of both Quint models and match the recorded state counts.
 The offline image must witness every outcome and reproduce the committed traces.
 The checker must refute `binder_probe` without capacities and `ui_probe` without its build guard.
