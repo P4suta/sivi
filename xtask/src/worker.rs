@@ -1,10 +1,34 @@
 //! The resource boundary of a verification worker.
 
+use std::time::Duration;
+
 pub const CPU_NANOS: i64 = 2_000_000_000;
 pub const MEMORY_BYTES: i64 = 4_294_967_296;
 pub const PROCESS_LIMIT: i64 = 256;
 const CPU_COUNT: i64 = 2;
 const FIRST_RESERVED_EXIT: i32 = 124;
+
+pub(crate) const PREPARATION_LIMIT: Duration = Duration::from_mins(20);
+
+pub(crate) const fn budget(verifier: Verifier) -> Duration {
+    match verifier {
+        Verifier::Kani | Verifier::Mutants => Duration::from_hours(2),
+        Verifier::Miri => Duration::from_hours(1),
+        Verifier::Fuzz | Verifier::Verus => Duration::from_mins(30),
+        Verifier::Quint => Duration::from_mins(15),
+    }
+}
+
+pub(crate) fn run_deadline(
+    verifier: Verifier,
+    started: Duration,
+    ready: Duration,
+) -> Option<Duration> {
+    if ready.checked_sub(started)? >= PREPARATION_LIMIT {
+        return None;
+    }
+    ready.checked_add(budget(verifier))
+}
 
 /// One verifier of the obligation portfolio.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,5 +114,30 @@ impl Limits {
             && self.memory_swap == self.memory
             && self.processes > 0
             && self.processes <= PROCESS_LIMIT
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn preparation_cannot_consume_or_extend_a_verifier_budget() {
+        use super::{Verifier, run_deadline};
+        use crate::containers::{PREPARATION_LIMIT, budget};
+        use std::time::Duration;
+        let start = Duration::from_hours(3);
+        let limit = start + PREPARATION_LIMIT;
+        let last = limit.checked_sub(Duration::from_nanos(1)).unwrap();
+        for verifier in Verifier::ALL {
+            for ready in [start, last] {
+                assert_eq!(
+                    run_deadline(verifier, start, ready),
+                    Some(ready + budget(verifier))
+                );
+            }
+            for invalid in [Duration::ZERO, limit, Duration::MAX] {
+                assert_eq!(run_deadline(verifier, start, invalid), None);
+            }
+            assert_eq!(run_deadline(verifier, Duration::MAX, Duration::MAX), None);
+        }
     }
 }

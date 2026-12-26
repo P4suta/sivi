@@ -452,6 +452,7 @@ pub fn generate(root: &Path) -> Result<()> {
     let manifest = obligations::load(&root)?;
     let models = models(&manifest)?;
     let campaign = Campaign::open(&root)?;
+    campaign.prepare(crate::worker::Verifier::Quint);
     let result = generate_in(&root, &models, &campaign);
     crate::containers::finish(result, campaign.close())
 }

@@ -854,15 +854,12 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
         &root.join(RECEIPTS).join("plan.json"),
         &serde_json::to_vec_pretty(&plan)?,
     )?;
-    let campaign = if options.ci || options.only.is_some() {
-        Campaign::selected(root)?
-    } else {
-        Campaign::open(root)?
-    };
+    let campaign = Campaign::open(root)?;
     let result = (|| {
         for name in &plan.steps {
             let step = Step::named(name).context("invalid planned verifier")?;
             eprintln!("proofs: {}", step.name());
+            campaign.prepare(step);
             match step {
                 Step::Quint => crate::quint::verify(root, &campaign)?,
                 Step::Kani | Step::Verus | Step::Miri | Step::Fuzz | Step::Mutants => {
@@ -901,6 +898,7 @@ pub fn worker(root: &Path, step: &str) -> Result<()> {
 /// Returns an error when the target is unknown, the count is not a number, or the run finds a crash.
 pub fn fuzz(root: &Path, target: &str, runs: &str) -> Result<()> {
     let campaign = Campaign::open(root)?;
+    campaign.prepare(Step::Fuzz);
     let result = containers::rust_worker(root, &campaign, &["fuzz-worker", target, runs]);
     containers::finish(result, campaign.close())
 }

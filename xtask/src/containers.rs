@@ -3,6 +3,7 @@
 use crate::fs;
 use crate::tool::{self, TIMEOUT_PROGRAM, Tool};
 use crate::worker::{self, Limits, Verifier};
+pub(crate) use crate::worker::{PREPARATION_LIMIT, budget};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use sha2::Digest as _;
@@ -20,9 +21,6 @@ const BUILDER_PREFIX: &str = "sivi-proof-";
 const BUILD_DIRECTORY: &str = "target/proofs/container-build";
 const LOG_DIRECTORY: &str = "target/proofs/containers";
 const POLL: Duration = Duration::from_secs(1);
-const CAMPAIGN_LIMIT: Duration = Duration::from_hours(2);
-const SELECTED_LIMIT: Duration = Duration::from_mins(20);
-pub(crate) const PREPARATION_LIMIT: Duration = Duration::from_mins(20);
 const BOUNDARY_LIMIT: Duration = Duration::from_mins(15);
 const WORKER_TIMEOUT: &str = "7200s";
 const LOG_LIMIT: &str = "10m";
@@ -54,15 +52,6 @@ const WRITABLE_DIRECTORIES: [&str; 8] = [
     "xtask/proofs/fuzz-fixture/artifacts",
     "xtask/proofs/fuzz-fixture/corpus",
 ];
-
-pub(crate) const fn budget(verifier: Verifier) -> Duration {
-    match verifier {
-        Verifier::Kani | Verifier::Mutants => Duration::from_hours(2),
-        Verifier::Miri => Duration::from_hours(1),
-        Verifier::Fuzz | Verifier::Verus => Duration::from_mins(30),
-        Verifier::Quint => Duration::from_mins(15),
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 struct Recipe<'a> {
@@ -229,7 +218,8 @@ pub struct Campaign<'a> {
     root: &'a Path,
     lease: Owned<'a>,
     started: tool::Timer,
-    limit: Duration,
+    limit: Cell<Duration>,
+    pending: Cell<Option<(Verifier, Duration)>>,
     clean: Cell<bool>,
     evidence: RefCell<Vec<serde_json::Value>>,
 }
@@ -241,16 +231,13 @@ impl<'a> Campaign<'a> {
     ///
     /// Refuses unsupported limits or an existing campaign without stealing its reservation.
     pub fn open(root: &'a Path) -> Result<Self> {
-        Self::open_for(root, CAMPAIGN_LIMIT)
+        Self::open_for(root, PREPARATION_LIMIT)
     }
 
-    /// Reserves a short campaign for the contracts selected by a change.
-    ///
-    /// # Errors
-    ///
-    /// Refuses unsupported limits or another campaign without stealing its reservation.
-    pub fn selected(root: &'a Path) -> Result<Self> {
-        Self::open_for(root, SELECTED_LIMIT)
+    pub(crate) fn prepare(&self, verifier: Verifier) {
+        let start = self.started.elapsed();
+        self.limit.set(start.saturating_add(PREPARATION_LIMIT));
+        self.pending.set(Some((verifier, start)));
     }
 
     fn open_for(root: &'a Path, limit: Duration) -> Result<Self> {
@@ -308,7 +295,8 @@ impl<'a> Campaign<'a> {
                 root,
                 lease,
                 started: tool::Timer::start(),
-                limit,
+                limit: Cell::new(limit),
+                pending: Cell::new(None),
                 clean: Cell::new(true),
                 evidence: RefCell::new(Vec::new()),
             });
@@ -317,7 +305,8 @@ impl<'a> Campaign<'a> {
             root,
             lease,
             started: tool::Timer::start(),
-            limit,
+            limit: Cell::new(limit),
+            pending: Cell::new(None),
             clean: Cell::new(true),
             evidence: RefCell::new(Vec::new()),
         })
@@ -342,7 +331,7 @@ impl<'a> Campaign<'a> {
             "verification was cancelled; evidence remains incomplete"
         );
         ensure!(
-            self.started.elapsed() < self.limit,
+            self.started.elapsed() < self.limit.get(),
             "the campaign reached its safety stop; verification remains incomplete"
         );
         Ok(())
@@ -352,6 +341,7 @@ impl<'a> Campaign<'a> {
         self.within_budget()?;
         let seconds = self
             .limit
+            .get()
             .saturating_sub(self.started.elapsed())
             .as_secs()
             .max(1);
@@ -381,6 +371,17 @@ impl<'a> Campaign<'a> {
     }
 
     fn build_stage(&self, image: &str, recipe: Recipe<'_>) -> Result<()> {
+        self.prepare_image(image, recipe)?;
+        self.within_budget()?;
+        if let Some((verifier, start)) = self.pending.take() {
+            let deadline = worker::run_deadline(verifier, start, self.started.elapsed())
+                .context("image preparation reached its deadline")?;
+            self.limit.set(deadline);
+        }
+        Ok(())
+    }
+
+    fn prepare_image(&self, image: &str, recipe: Recipe<'_>) -> Result<()> {
         self.within_budget()?;
         let present = tool::output(
             Tool::Docker
@@ -972,7 +973,8 @@ pub fn cleanup(root: &Path, identity: &str) -> Result<()> {
         root,
         lease: Owned { root, id: lease.id },
         started: tool::Timer::start(),
-        limit: CAMPAIGN_LIMIT,
+        limit: Cell::new(PREPARATION_LIMIT),
+        pending: Cell::new(None),
         clean: Cell::new(false),
         evidence: RefCell::new(Vec::new()),
     };
