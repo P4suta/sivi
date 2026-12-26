@@ -44,7 +44,6 @@ const MIRI_PROFILE: &str = "miri";
 const MUTANTS_OUTPUT: &str = "target/proofs/mutants";
 /// The crates the mutation campaign runs over, each judged by its own tests alone.
 const MUTANT_PACKAGES: [&str; 3] = ["sivi-core", "sivi-markdown", "sivi-theme"];
-const CORE_PACKAGE: &str = "sivi-core";
 const FIXTURE_OUTPUT: &str = "target/proofs/fixtures";
 
 pub use crate::worker::Verifier as Step;
@@ -811,9 +810,23 @@ pub const fn within(count: u64, ceiling: u64) -> bool {
     count <= ceiling
 }
 
+fn campaign_summary(package: &str, outcomes: &Outcomes) -> String {
+    format!(
+        "{package}: {} selected, {} caught, {} missed, {} timed out, {} unviable",
+        outcomes.total_mutants,
+        outcomes.caught,
+        outcomes.missed,
+        outcomes.timeout,
+        outcomes.unviable
+    )
+}
+
 /// What a campaign over `package` leaves to fix, with its counts when anything does.
 fn package_findings(package: &str, outcomes: &Outcomes) -> Vec<String> {
     let mut findings = Vec::new();
+    if outcomes.total_mutants <= outcomes.unviable {
+        findings.push(format!("{package}: no viable mutants reached the tests"));
+    }
     if !within(outcomes.missed, MISSED_CEILING) {
         findings.extend(
             outcomes.named(MISSED_SUMMARY).iter().map(|mutant| {
@@ -829,10 +842,7 @@ fn package_findings(package: &str, outcomes: &Outcomes) -> Vec<String> {
         }));
     }
     if !findings.is_empty() {
-        findings.push(format!(
-            "{package}: {} missed, {} timed out, {} of {} caught",
-            outcomes.missed, outcomes.timeout, outcomes.caught, outcomes.total_mutants
-        ));
+        findings.push(campaign_summary(package, outcomes));
     }
     findings
 }
@@ -851,15 +861,11 @@ fn verify_mutants(root: &Path) -> Result<()> {
             Some(package),
             &root.join(MUTANTS_OUTPUT).join(package),
         )?;
-        if package == CORE_PACKAGE && discover(root)?.is_empty() && outcomes.total_mutants == 0 {
-            eprintln!("mutants: the core defines no rule module yet, so only the fixture runs");
-            continue;
+        let package_results = package_findings(package, &outcomes);
+        if package_results.is_empty() {
+            eprintln!("{}", campaign_summary(package, &outcomes));
         }
-        ensure!(
-            outcomes.total_mutants > 0,
-            "the mutation campaign over {package} found nothing to mutate"
-        );
-        findings.extend(package_findings(package, &outcomes));
+        findings.extend(package_results);
     }
     ensure!(
         findings.is_empty(),
@@ -1080,6 +1086,31 @@ mod tests {
         wrong = complete;
         wrong.total_mutants = u64::MAX;
         assert!(wrong.account_for(&selected).is_err());
+    }
+
+    #[test]
+    fn a_package_must_exercise_viable_mutants() {
+        let mut results = complete_campaign();
+        let findings = |outcomes: &Outcomes| super::package_findings("sivi-core", outcomes);
+        let report = findings(&results);
+        assert!(report.iter().any(|line| line.contains("1 unviable")));
+        assert!(report.iter().any(|line| line.contains("`a` survived")));
+        assert!(report.iter().any(|line| line.contains("`c`")));
+        results
+            .runs
+            .retain(|run| !matches!(run.summary.as_str(), MISSED_SUMMARY | TIMEOUT_SUMMARY));
+        results.missed = 0;
+        results.timeout = 0;
+        results.total_mutants = 2;
+        assert_eq!(findings(&results), Vec::<String>::new());
+        results.runs.retain(|run| run.summary != "CaughtMutant");
+        results.caught = 0;
+        results.total_mutants = 1;
+        assert!(
+            findings(&results)
+                .iter()
+                .any(|line| line.contains("no viable"))
+        );
     }
 
     #[test]
