@@ -150,6 +150,13 @@ pub fn status(command: &mut Command, what: &str) -> Result<bool> {
     Ok(status.success())
 }
 
+pub(crate) fn exit_code(command: &mut Command, what: &str) -> Result<i32> {
+    let status = command.status().with_context(|| format!("start {what}"))?;
+    status
+        .code()
+        .with_context(|| format!("{what} stopped without an exit code: {status}"))
+}
+
 /// Runs a command with captured streams.
 ///
 /// # Errors

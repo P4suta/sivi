@@ -640,7 +640,7 @@ pub struct Outcomes {
     pub timeout: u64,
     pub unviable: u64,
     /// Every run of the campaign, including the baseline, under the key cargo-mutants writes.
-    #[serde(default, rename = "outcomes")]
+    #[serde(rename = "outcomes")]
     pub runs: Vec<Run>,
 }
 
@@ -665,8 +665,41 @@ pub struct Mutant {
 
 const TIMEOUT_SUMMARY: &str = "Timeout";
 const MISSED_SUMMARY: &str = "MissedMutant";
+const MISSED_EXIT: i32 = 2;
 
 impl Outcomes {
+    fn finished(bytes: &[u8], exit: i32) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Report {
+            cargo_mutants_version: String,
+            end_time: String,
+            success: u64,
+            #[serde(flatten)]
+            counts: Outcomes,
+        }
+
+        let report: Report =
+            serde_json::from_slice(bytes).context("parse the mutation outcomes")?;
+        ensure!(
+            report.cargo_mutants_version == MUTANTS_VERSION
+                && !report.end_time.trim().is_empty()
+                && report.success == 0,
+            "expected a finished test run from cargo-mutants {MUTANTS_VERSION}"
+        );
+        let counts = report.counts;
+        ensure!(
+            counts.timeout == 0,
+            "mutants timed out: {:?}",
+            counts.named(TIMEOUT_SUMMARY)
+        );
+        let expected = if counts.missed > 0 { MISSED_EXIT } else { 0 };
+        ensure!(
+            exit == expected,
+            "cargo-mutants exited with {exit} but its results require {expected}"
+        );
+        Ok(counts)
+    }
+
     fn account_for(&self, selected: &[Mutant]) -> Result<()> {
         let mut pending = std::collections::BTreeSet::new();
         for mutant in selected {
@@ -751,12 +784,11 @@ fn campaign(
         command.args(["--package", package, "--test-package", package]);
     }
     command.arg("--output").arg(output);
-    tool::status(&mut command, "cargo mutants")?;
+    let exit = tool::exit_code(&mut command, "cargo mutants")?;
     let reports = output.join("mutants.out");
     let listed: Vec<Mutant> = serde_json::from_slice(&fs::read(&reports.join("mutants.json"))?)
         .context("parse the selected mutants")?;
-    let outcomes: Outcomes = serde_json::from_slice(&fs::read(&reports.join("outcomes.json"))?)
-        .context("parse the mutation outcomes")?;
+    let outcomes = Outcomes::finished(&fs::read(&reports.join("outcomes.json"))?, exit)?;
     outcomes.account_for(&listed)?;
     Ok(outcomes)
 }
@@ -974,6 +1006,48 @@ mod tests {
             ]}"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn only_a_finished_mutation_report_explains_the_exit_code() {
+        use serde_json::json;
+        let mut report = json!({
+            "cargo_mutants_version": super::MUTANTS_VERSION,
+            "end_time": "2026-12-26T12:00:00Z",
+            "total_mutants": 1, "missed": 0, "caught": 1, "timeout": 0,
+            "unviable": 0, "success": 0,
+            "outcomes": [
+                {"scenario": "Baseline", "summary": "Success"},
+                {"scenario": {"Mutant": {"name": "a"}}, "summary": "CaughtMutant"}
+            ]
+        });
+        let accepts = |data: &serde_json::Value, code| {
+            Outcomes::finished(&serde_json::to_vec(data).unwrap(), code).is_ok()
+        };
+        for code in -1..=255 {
+            assert_eq!(accepts(&report, code), code == 0);
+        }
+        for (field, value) in [
+            ("end_time", json!(null)),
+            ("end_time", json!("")),
+            ("success", json!(1)),
+            ("cargo_mutants_version", json!("unknown")),
+            ("outcomes", json!(null)),
+        ] {
+            let mut bad = report.clone();
+            bad[field] = value;
+            assert!(!accepts(&bad, 0));
+        }
+        report["caught"] = json!(0);
+        report["missed"] = json!(1);
+        report["outcomes"][1]["summary"] = json!(MISSED_SUMMARY);
+        for code in -1..=255 {
+            assert_eq!(accepts(&report, code), code == 2);
+        }
+        report["timeout"] = json!(1);
+        for code in -1..=255 {
+            assert!(!accepts(&report, code));
+        }
     }
 
     #[test]
