@@ -16,7 +16,10 @@ Unrun heavy checks remain unverified until a candidate run supplies their eviden
 | cargo-fuzz | 0.13.2 | Every target of `fuzz/` over its committed corpus | `xtask/proofs/fuzz-fixture`, whose corpus makes its target panic |
 | cargo-mutants | 27.1.0 | One campaign each over `sivi-core`, `sivi-markdown`, and `sivi-theme`, judged by the crate's own tests, with zero missed and zero timed-out mutants; the generated color tables are left out, since a mutated entry is data that the generator check and the light-table proof own | `xtask/proofs/mutants-fixture`, whose test asserts nothing |
 
-Each run writes a receipt under `target/proofs/receipts/` bound to the complete source inputs, selected scope, verifier version, container image, limits, and completed result.
+The runner records container identities, resource limits, and exit states under `target/proofs/containers/`.
+A worker checks the [`oom_kill` counter](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files) after its command finishes.
+If the kernel killed a child process to reclaim memory, the verifier supplies no verdict.
+Read the [workflow runs](https://github.com/34dipity/sivi/actions/workflows/release-check.yml) for candidate results.
 
 The `TLC` model checker must confirm `safe` in every reachable state of both Quint models and match the recorded state counts.
 The offline image must witness every outcome and reproduce the committed traces.
@@ -51,7 +54,6 @@ The interface must keep quitting one key away, run one build at a time, and keep
 | `color_rules` | the light table rises and every channel reads back; every color has a luminance within one; the ratio of any two luminances lies from one to twenty-one and is one for equal luminances; a channel over another lies between the two and is either one at the ends; the symmetry of a contrast and the Oklab form of every gray are held by tests, since the root searches lie beyond the solver's budget | — |
 | `palette_rules` | the hues of every harmony lie within the turn, start at the seed, read as the harmony says, and form at most three families; three hues form at least one family and at most three, one when they lie within the span | — |
 | `ui_rules` | both streams must be terminals before the interface opens; the quit key leaves every state quitting; a build starts only when none runs or the one that ran has ended; every selection stays within its count after every event, over every state and event | — |
-| `verification_rules` | Workers run within processor, memory, swap, and process limits, and an incomplete run supplies no verdict. | None |
 
 The [publication tests](../../crates/sivi/src/publish.rs) interrupt the file operations after creation, writing, sync, and rename.
 The target holds the old bytes until the rename and the complete replacement afterward.
@@ -79,27 +81,3 @@ Unit tests exercise both rules, and the Kani manifest retains both harnesses.
 | `schemes_toml` | `sivi_theme::schemes::parse` | no panic; every accepted entry is found by its slug and spells its colors as `#rrggbb`; a refusal names a reason; the read is deterministic |
 
 The Typst layout engine is an external boundary; `docs/verification/typst-boundary.md` lists the assumptions and the tests that keep them.
-
-## The last full run
-
-`just push-check` ran clean on 2026-10-14 on a macOS host with Apple silicon, with the versions pinned at that time.
-At that time, `push-check` included the heavy inventory; [the release-gate decision](../adr/run-heavy-verification-at-the-release-gate.md) changes its timing from 2026-10-22 onward.
-The receipts under `target/proofs/receipts/` name one input digest for every verifier of that run.
-
-| Gate | Outcome |
-| --- | --- |
-| `cargo xtask check` | clean, with 290 tests passed and the PDF dump and gallery tools skipped |
-| Kani | 39 harnesses verified, and every probe and the negative fixture refused |
-| Verus | every listed function verified under `--no-cheating`, and the negative fixture refused |
-| Z3 | the generated lemma unsatisfiable, and its negative twin satisfiable |
-| Alloy | 3 assertions hold within their scope, have an instance, and fail without their validator |
-| Quint | the binder model and the interface model typecheck, hold their invariants, witness every outcome, and reproduce their traces, and each probe breaks the invariant |
-| Miri | every test of the pure crates passed, and the fixture refused |
-| cargo-fuzz | every corpus replayed without a panic, and the fixture refused |
-| cargo-mutants over `sivi-core` | 1123 mutants, 530 caught, 593 unviable, none missed |
-| cargo-mutants over `sivi-markdown` | 113 mutants, 44 caught, 69 unviable, none missed |
-| cargo-mutants over `sivi-theme` | 337 mutants, 111 caught, 226 unviable, none missed |
-| cargo-mutants over the fixture | 5 mutants left alive, as the gate requires |
-
-The workflows under `.github/` passed actionlint and zizmor and have never run, since the repository has no remote.
-No other operating system has run the gates yet, so the byte-identical PDF is shown on one host only.

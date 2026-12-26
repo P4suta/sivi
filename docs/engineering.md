@@ -70,8 +70,9 @@ Everything outside `raw` stays fully linted.
 `just check` runs the lints, the structure gate, the record gate, the tests, and the dependency checks.
 `just push-check` runs the same fast gate before a push, and pull-request CI runs it on one pinned Linux runner.
 
-The manually dispatched release workflow runs `just release-check`.
-That command adds the newest advisories and the full proof inventory with Miri, fuzz corpus replays, and mutation testing.
+The release workflow runs the checks in `just release-check` across independent jobs.
+The jobs add the newest advisories, a check of the container boundary, and the full inventory with Miri, fuzz corpus replays, and mutation testing.
+The [worker module](../xtask/src/worker.rs) defines the resource limits and distinguishes a refusal from an incomplete run.
 The workflow also runs the native tests on macOS and Windows.
 
 `just proofs`, `just mutants`, and `just fuzz` stay available on demand, and `just proofs-ci` runs a reduced inventory without mutation testing.

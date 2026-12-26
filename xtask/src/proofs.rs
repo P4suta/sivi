@@ -10,9 +10,6 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Where each verifier writes the receipt of its last run.
-pub const RECEIPTS: &str = "target/proofs/receipts";
-
 /// A crate whose one harness asserts a false claim, which the Kani gate must refuse.
 pub const KANI_FIXTURE: &str = "xtask/proofs/kani-negative";
 pub const KANI_FIXTURE_HARNESS: &str = "the_gate_refuses_a_false_claim";
@@ -50,7 +47,7 @@ const MUTANT_PACKAGES: [&str; 3] = ["sivi-core", "sivi-markdown", "sivi-theme"];
 const CORE_PACKAGE: &str = "sivi-core";
 const FIXTURE_OUTPUT: &str = "target/proofs/fixtures";
 
-pub use sivi_core::verification_rules::Verifier as Step;
+pub use crate::worker::Verifier as Step;
 
 /// Which verifiers run.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -94,9 +91,15 @@ impl Options {
     }
 
     fn selection(self, root: &Path) -> Result<Plan> {
+        let selected = self.selected();
         Ok(Plan {
             inputs: containers::source_digest(root)?,
-            steps: self.selected().iter().map(|step| step.name()).collect(),
+            steps: selected.iter().map(|step| step.name()).collect(),
+            preparation_seconds: containers::PREPARATION_LIMIT.as_secs(),
+            verifier_seconds: selected
+                .into_iter()
+                .map(|step| (step.name(), containers::budget(step).as_secs()))
+                .collect(),
         })
     }
 }
@@ -105,6 +108,8 @@ impl Options {
 struct Plan {
     inputs: String,
     steps: Vec<&'static str>,
+    preparation_seconds: u64,
+    verifier_seconds: std::collections::BTreeMap<&'static str, u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -790,33 +795,6 @@ fn verify_mutants(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn receipt(root: &Path, step: Step, plan: &Plan, campaign: &Campaign<'_>) -> Result<()> {
-    let version = match step {
-        Step::Kani => KANI_VERSION,
-        Step::Verus => verus::VERSION,
-        Step::Quint => crate::quint::QUINT_VERSION,
-        Step::Miri => tool::NIGHTLY,
-        Step::Fuzz => FUZZ_VERSION,
-        Step::Mutants => MUTANTS_VERSION,
-    };
-    let receipt = serde_json::json!({
-        "step": step.name(),
-        "version": version,
-        "inputs": containers::source_digest(root)?,
-        "image": match step {
-            Step::Quint => crate::quint::image(root)?,
-            Step::Kani | Step::Verus | Step::Miri | Step::Fuzz | Step::Mutants => containers::rust_image(root)?,
-        },
-        "target": "linux/amd64",
-        "limits": {"cpus": 2, "memory_bytes": 4_294_967_296_u64, "swap_bytes": 0, "pids": 256},
-        "result": "pass",
-        "selection": plan,
-        "containers": campaign.evidence(),
-    });
-    let path = root.join(RECEIPTS).join(format!("{}.json", step.name()));
-    fs::write(&path, serde_json::to_string_pretty(&receipt)?.as_bytes())
-}
-
 fn verify_native(root: &Path, step: Step) -> Result<()> {
     containers::require_worker()?;
     match step {
@@ -827,6 +805,24 @@ fn verify_native(root: &Path, step: Step) -> Result<()> {
         Step::Fuzz => verify_fuzz(root)?,
         Step::Mutants => verify_mutants(root)?,
     }
+    Ok(())
+}
+
+fn check_all(steps: &[Step], mut verify: impl FnMut(Step) -> Result<()>) -> Result<()> {
+    use crate::worker::Verdict;
+    let mut failures = Vec::new();
+    for &step in steps {
+        let name = step.name();
+        match Verdict::from(verify(step)) {
+            Verdict::Held => {}
+            Verdict::Refused(error) => failures.push(format!("{name} refused: {error:#}")),
+            Verdict::Incomplete(error) => {
+                failures.push(format!("{name} incomplete: {error:#}"));
+                break;
+            }
+        }
+    }
+    ensure!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
 
@@ -841,39 +837,23 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
     if options.plan {
         return Ok(());
     }
-    fs::remove_dir_all(&root.join(RECEIPTS))?;
-    fs::write(
-        &root.join(RECEIPTS).join("plan.json"),
-        &serde_json::to_vec_pretty(&plan)?,
-    )?;
-    let campaign = if options.ci || options.only.is_some() {
-        Campaign::selected(root)?
-    } else {
-        Campaign::open(root)?
-    };
-    let result = (|| {
-        for name in &plan.steps {
-            let step = Step::named(name).context("invalid planned verifier")?;
-            eprintln!("proofs: {}", step.name());
-            match step {
-                Step::Quint => crate::quint::verify(root, &campaign)?,
-                Step::Kani | Step::Verus | Step::Miri | Step::Fuzz | Step::Mutants => {
-                    containers::rust_worker(root, &campaign, &["proof-worker", step.name()])?;
-                }
+    let campaign = Campaign::open(root)?;
+    let result = check_all(&options.selected(), |step| {
+        eprintln!("proofs: {}", step.name());
+        campaign.prepare(step);
+        let verified = match step {
+            Step::Quint => crate::quint::verify(root, &campaign),
+            Step::Kani | Step::Verus | Step::Miri | Step::Fuzz | Step::Mutants => {
+                containers::rust_worker(root, &campaign, &["proof-worker", step.name()])
             }
-            ensure!(
-                containers::source_digest(root)? == plan.inputs,
-                "verification inputs changed during the campaign"
-            );
-            receipt(root, step, &plan, &campaign)?;
-        }
-        Ok(())
-    })();
-    containers::finish(result, campaign.close())?;
-    fs::write(
-        &root.join(RECEIPTS).join("complete.json"),
-        &serde_json::to_vec_pretty(&plan)?,
-    )
+        };
+        ensure!(
+            containers::source_digest(root)? == plan.inputs,
+            "verification inputs changed during the campaign"
+        );
+        verified
+    });
+    containers::finish(result, campaign.close())
 }
 
 /// The internal entry point accepts only a worker whose kernel limits were checked.
@@ -893,6 +873,7 @@ pub fn worker(root: &Path, step: &str) -> Result<()> {
 /// Returns an error when the target is unknown, the count is not a number, or the run finds a crash.
 pub fn fuzz(root: &Path, target: &str, runs: &str) -> Result<()> {
     let campaign = Campaign::open(root)?;
+    campaign.prepare(Step::Fuzz);
     let result = containers::rust_worker(root, &campaign, &["fuzz-worker", target, runs]);
     containers::finish(result, campaign.close())
 }
@@ -984,6 +965,9 @@ mod tests {
             }
         }
         let workflow = include_str!("../../.github/workflows/release-check.yml");
+        assert!(workflow.contains("target/proofs/containers/"));
+        assert!(workflow.contains("target/proofs/container-build/*.log"));
+        assert!(!workflow.contains("target/proofs/receipts/"));
         for line in workflow.lines() {
             let Some(path) = line.trim().strip_prefix("target/proofs/jobs/") else {
                 continue;
@@ -999,10 +983,29 @@ mod tests {
         let workflow = include_str!("../../.github/workflows/release-check.yml");
         let (jobs, gate) = workflow.split_once("\n  release-success:").unwrap();
         let (linux, native) = jobs.split_once("\n  test:").unwrap();
-        assert!(linux.contains("if: inputs.verifier != ''"));
-        assert!(linux.contains(r#"cargo xtask proofs --only "$VERIFIER""#));
-        assert!(linux.contains("if: inputs.verifier == ''"));
+        assert!(gate.contains("needs: [gate, proofs, self-check, test]"));
+        let (fast, workers) = linux.split_once("\n  proofs:").unwrap();
+        let (proofs, boundary) = workers.split_once("\n  self-check:").unwrap();
+        assert!(fast.contains("if: inputs.verifier == ''"));
+        assert!(fast.contains("cargo xtask check"));
+        assert!(fast.contains("cargo xtask advisories"));
+        let all = serde_json::to_string(&Step::ALL.map(Step::name)).unwrap();
+        for required in [
+            "if: inputs.verifier != 'self-check'",
+            "fail-fast: false",
+            &format!("|| '{all}'"),
+            "format('[{0}]', toJSON(inputs.verifier))",
+            "VERIFIER: ${{ matrix.verifier }}",
+            r#"cargo xtask proofs --only "$VERIFIER""#,
+            "name: proof-${{ matrix.verifier }}",
+        ] {
+            assert!(proofs.contains(required), "{required}");
+        }
+        assert!(boundary.contains("inputs.verifier == '' || inputs.verifier == 'self-check'"));
+        assert!(boundary.contains("cargo xtask proofs --self-check"));
+        assert!(include_str!("../../justfile").contains("cargo xtask proofs --self-check"));
         assert!(native.contains("if: inputs.verifier == ''"));
+        assert!(gate.contains("all(. == \"success\")"));
         assert!(gate.contains("VERIFIER: ${{ inputs.verifier }}"));
         assert!(gate.contains(r#"test -z "$VERIFIER""#));
         for selection in ["", " ", "--plan", "quint --ci", "quint,miri"] {
@@ -1019,6 +1022,57 @@ mod tests {
             assert!(plan.plan);
             assert_eq!(plan.selected(), [step]);
         }
+    }
+
+    #[test]
+    fn refusals_accumulate_but_incomplete_results_stop_the_campaign() {
+        let mut ran = Vec::new();
+        let steps = [Step::Quint, Step::Verus, Step::Fuzz, Step::Miri];
+        let error = super::check_all(&steps, |step| {
+            ran.push(step);
+            if matches!(step, Step::Quint | Step::Fuzz) {
+                Err(crate::worker::refusal("property".into()))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(ran, steps);
+        let all = format!("{error:#}");
+        assert!(all.contains("quint") && all.contains("fuzz"));
+        ran.clear();
+        let incomplete = super::check_all(&steps, |step| {
+            ran.push(step);
+            match step {
+                Step::Quint => Err(crate::worker::refusal("property".into())),
+                Step::Verus => Err(anyhow::anyhow!("engine offline")),
+                Step::Miri | Step::Fuzz | Step::Kani | Step::Mutants => Ok(()),
+            }
+        })
+        .unwrap_err();
+        assert_eq!(ran, [Step::Quint, Step::Verus]);
+        let stopped = format!("{incomplete:#}");
+        assert!(stopped.contains("quint") && stopped.contains("engine offline"));
+        super::check_all(&steps, |_| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn the_plan_gives_each_verifier_a_budget_after_preparation() {
+        const OBSERVED_MUTATION_SECONDS: u64 = 31 * 60 + 43;
+        let root = crate::root().unwrap();
+        let plan =
+            |options: Options| serde_json::to_value(options.selection(&root).unwrap()).unwrap();
+        let full = plan(Options::default());
+        assert!(full["preparation_seconds"].as_u64().is_some_and(|s| s > 0));
+        let limits = full["verifier_seconds"].as_object().unwrap();
+        assert_eq!(limits.len(), Step::ALL.len());
+        for step in Step::ALL {
+            assert!(limits[step.name()].as_u64().is_some_and(|s| s > 0));
+        }
+        let focused = plan(Options::from_words(&["--only", "mutants"]).unwrap());
+        assert_eq!(focused["verifier_seconds"].as_object().unwrap().len(), 1);
+        assert_eq!(focused["verifier_seconds"]["mutants"], limits["mutants"]);
+        assert!(limits["mutants"].as_u64().unwrap() > OBSERVED_MUTATION_SECONDS);
     }
 
     #[test]
@@ -1107,6 +1161,19 @@ mod tests {
                 specifications: vec!["fit".to_owned()],
             },
         )]
+    }
+
+    #[test]
+    fn the_workspace_declares_each_current_harness_and_probe() {
+        let root = crate::root().unwrap();
+        let discovered = super::discover(&root).unwrap();
+        let manifest = crate::obligations::load(&root).unwrap();
+        let sources = |source: &str| crate::fs::read_to_string(&root.join(source));
+        assert_ne!(discovered, Vec::new());
+        assert_eq!(
+            inventory_findings(&discovered, &manifest, &sources),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

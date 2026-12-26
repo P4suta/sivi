@@ -2,11 +2,12 @@
 
 use crate::fs;
 use crate::tool::{self, TIMEOUT_PROGRAM, Tool};
+use crate::worker::{self, Limits, Verifier};
+pub(crate) use crate::worker::{PREPARATION_LIMIT, budget};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use sha2::Digest as _;
-use sivi_core::verification_rules::{self, Limits};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fmt;
 use std::fmt::Write as _;
@@ -20,8 +21,6 @@ const BUILDER_PREFIX: &str = "sivi-proof-";
 const BUILD_DIRECTORY: &str = "target/proofs/container-build";
 const LOG_DIRECTORY: &str = "target/proofs/containers";
 const POLL: Duration = Duration::from_secs(1);
-const CAMPAIGN_LIMIT: Duration = Duration::from_hours(2);
-const SELECTED_LIMIT: Duration = Duration::from_mins(20);
 const BOUNDARY_LIMIT: Duration = Duration::from_mins(15);
 const WORKER_TIMEOUT: &str = "7200s";
 const LOG_LIMIT: &str = "10m";
@@ -36,6 +35,31 @@ const DOCKER_MARKER: &str = "/.dockerenv";
 const DOCKER_NOT_STARTED: &str = "0001-01-01T00:00:00Z";
 const CGROUP_CPU: &str = "/sys/fs/cgroup/cpu.max";
 const CGROUP_MEMORY: &str = "/sys/fs/cgroup/memory.max";
+const CGROUP_EVENTS: &str = "/sys/fs/cgroup/memory.events";
+const CHILD_OOM: i32 = 200;
+/// A verifier can report success even after the kernel kills one of its children.
+const CHECK_MEMORY: &str = r#"
+marker=$1
+events=$2
+shift 2
+"$@"
+status=$?
+[ -r "$events" ] || exit 125
+seen=
+while read -r key count extra
+do
+    [ "$key" = oom_kill ] || continue
+    [ -z "$seen$extra" ] || exit 125
+    case "$count" in
+        ''|*[!0-9]*) exit 125 ;;
+    esac
+    seen=$count
+done < "$events" || exit 125
+[ -n "$seen" ] || exit 125
+[ "$seen" = 0 ] || exit "$marker"
+[ "$status" != "$marker" ] || exit 125
+exit "$status"
+"#;
 const CGROUP_SWAP: &str = "/sys/fs/cgroup/memory.swap.max";
 const CGROUP_PIDS: &str = "/sys/fs/cgroup/pids.max";
 const BOUNDARY_OUTPUT: &str = "/out/boundary-evidence";
@@ -96,6 +120,16 @@ struct State {
     exit_code: i32,
     error: String,
     started_at: String,
+}
+
+fn completed(state: &State) -> bool {
+    worker::completed(
+        state.exit_code,
+        state.oom_killed
+            || state.running
+            || !state.error.is_empty()
+            || state.started_at == DOCKER_NOT_STARTED,
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -209,9 +243,9 @@ pub struct Campaign<'a> {
     root: &'a Path,
     lease: Owned<'a>,
     started: tool::Timer,
-    limit: Duration,
+    limit: Cell<Duration>,
+    pending: Cell<Option<(Verifier, Duration)>>,
     clean: Cell<bool>,
-    evidence: RefCell<Vec<serde_json::Value>>,
 }
 
 impl<'a> Campaign<'a> {
@@ -221,16 +255,13 @@ impl<'a> Campaign<'a> {
     ///
     /// Refuses unsupported limits or an existing campaign without stealing its reservation.
     pub fn open(root: &'a Path) -> Result<Self> {
-        Self::open_for(root, CAMPAIGN_LIMIT)
+        Self::open_for(root, PREPARATION_LIMIT)
     }
 
-    /// Reserves a short campaign for the contracts selected by a change.
-    ///
-    /// # Errors
-    ///
-    /// Refuses unsupported limits or another campaign without stealing its reservation.
-    pub fn selected(root: &'a Path) -> Result<Self> {
-        Self::open_for(root, SELECTED_LIMIT)
+    pub(crate) fn prepare(&self, verifier: Verifier) {
+        let start = self.started.elapsed();
+        self.limit.set(start.saturating_add(PREPARATION_LIMIT));
+        self.pending.set(Some((verifier, start)));
     }
 
     fn open_for(root: &'a Path, limit: Duration) -> Result<Self> {
@@ -288,18 +319,18 @@ impl<'a> Campaign<'a> {
                 root,
                 lease,
                 started: tool::Timer::start(),
-                limit,
+                limit: Cell::new(limit),
+                pending: Cell::new(None),
                 clean: Cell::new(true),
-                evidence: RefCell::new(Vec::new()),
             });
         }
         Ok(Self {
             root,
             lease,
             started: tool::Timer::start(),
-            limit,
+            limit: Cell::new(limit),
+            pending: Cell::new(None),
             clean: Cell::new(true),
-            evidence: RefCell::new(Vec::new()),
         })
     }
 
@@ -322,7 +353,7 @@ impl<'a> Campaign<'a> {
             "verification was cancelled; evidence remains incomplete"
         );
         ensure!(
-            self.started.elapsed() < self.limit,
+            self.started.elapsed() < self.limit.get(),
             "the campaign reached its safety stop; verification remains incomplete"
         );
         Ok(())
@@ -332,16 +363,11 @@ impl<'a> Campaign<'a> {
         self.within_budget()?;
         let seconds = self
             .limit
+            .get()
             .saturating_sub(self.started.elapsed())
             .as_secs()
             .max(1);
         Ok(format!("{seconds}s"))
-    }
-
-    /// The immutable container and image identities observed during this campaign.
-    #[must_use]
-    pub fn evidence(&self) -> Vec<serde_json::Value> {
-        self.evidence.borrow().clone()
     }
 
     /// Builds an image with a private, bounded `BuildKit` instance.
@@ -361,6 +387,17 @@ impl<'a> Campaign<'a> {
     }
 
     fn build_stage(&self, image: &str, recipe: Recipe<'_>) -> Result<()> {
+        self.prepare_image(image, recipe)?;
+        self.within_budget()?;
+        if let Some((verifier, start)) = self.pending.take() {
+            let deadline = worker::run_deadline(verifier, start, self.started.elapsed())
+                .context("image preparation reached its deadline")?;
+            self.limit.set(deadline);
+        }
+        Ok(())
+    }
+
+    fn prepare_image(&self, image: &str, recipe: Recipe<'_>) -> Result<()> {
         self.within_budget()?;
         let present = tool::output(
             Tool::Docker
@@ -560,13 +597,9 @@ impl<'a> Campaign<'a> {
             "the owned worker still runs; its reservation is retained"
         );
         let result = finish(monitored, stopped).and_then(|()| {
-            if !verification_rules::completed(
-                after.state.exit_code,
-                after.state.oom_killed,
-                !after.state.error.is_empty() || after.state.started_at == DOCKER_NOT_STARTED,
-            ) {
+            if !completed(&after.state) {
                 return Err(anyhow::Error::new(Incomplete {
-                    oom: after.state.oom_killed,
+                    oom: after.state.oom_killed || after.state.exit_code == CHILD_OOM,
                     exit: after.state.exit_code,
                 })
                 .context(format!(
@@ -645,11 +678,11 @@ impl<'a> Campaign<'a> {
             "memory_swap": after.host_config.memory_swap, "processes": after.host_config.pids_limit,
             "role": after.config.labels.get("org.sivi.verification"),
             "exit_code": after.state.exit_code, "oom_killed": after.state.oom_killed,
+            "child_oom": after.state.exit_code == CHILD_OOM,
             "error": after.state.error, "started_at": after.state.started_at,
             "log_exit_code": logs.status.code(),
             "elapsed_seconds": self.started.elapsed().as_secs()
         }))?.as_slice())?;
-        self.evidence.borrow_mut().push(serde_json::json!({"container": after.id, "image": after.image, "evidence": crate::portable(&evidence)}));
         ensure!(
             logs.status.success()
                 || (!after.state.running && after.state.started_at == DOCKER_NOT_STARTED),
@@ -806,6 +839,17 @@ fn timed_arguments(image: &str, arguments: &[OsString], deadline: &str) -> Resul
     result.extend_from_slice(options);
     result.push(image.into());
     result.extend(["--kill-after=10s", deadline].map(OsString::from));
+    result.extend(
+        [
+            Tool::WorkerShell.program(),
+            "-c",
+            CHECK_MEMORY,
+            "sivi-worker",
+        ]
+        .map(OsString::from),
+    );
+    result.push(CHILD_OOM.to_string().into());
+    result.push(CGROUP_EVENTS.into());
     result.extend_from_slice(
         arguments
             .get(image_index.saturating_add(1)..)
@@ -910,8 +954,10 @@ pub fn rust_worker(root: &Path, campaign: &Campaign<'_>, words: &[&str]) -> Resu
     let output = rust_output(root, campaign, words, RustStage::Proofs)?;
     ensure!(
         output.status.success(),
-        "proof worker failed with {}; see target/proofs/jobs",
-        output.status
+        worker::refusal(format!(
+            "proof worker failed with {}; see target/proofs/jobs",
+            output.status
+        ))
     );
     Ok(())
 }
@@ -956,9 +1002,9 @@ pub fn cleanup(root: &Path, identity: &str) -> Result<()> {
         root,
         lease: Owned { root, id: lease.id },
         started: tool::Timer::start(),
-        limit: CAMPAIGN_LIMIT,
+        limit: Cell::new(PREPARATION_LIMIT),
+        pending: Cell::new(None),
         clean: Cell::new(false),
-        evidence: RefCell::new(Vec::new()),
     };
     let filter = format!("label=org.sivi.campaign={identity}");
     let members = tool::capture(
@@ -1321,6 +1367,34 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_needs_a_clean_start_and_a_complete_exit() {
+        let mut state = super::State {
+            running: false,
+            oom_killed: false,
+            exit_code: 0,
+            error: String::new(),
+            started_at: "2026-01-01T00:00:00Z".into(),
+        };
+        for code in (0..=255).chain([i32::MIN, -1, i32::MAX]) {
+            state.exit_code = code;
+            assert_eq!(super::completed(&state), (0..124).contains(&code));
+            state.oom_killed = true;
+            assert!(!super::completed(&state));
+            state.error = "engine failure".into();
+            assert!(!super::completed(&state));
+            state.oom_killed = false;
+            assert!(!super::completed(&state));
+            state.error.clear();
+        }
+        state.exit_code = 0;
+        state.running = true;
+        assert!(!super::completed(&state));
+        state.running = false;
+        state.started_at = super::DOCKER_NOT_STARTED.into();
+        assert!(!super::completed(&state));
+    }
+
+    #[test]
     fn every_worker_has_limits_an_internal_deadline_and_bounded_logs() {
         let input: Vec<OsString> = ["run", "--rm", "--network", "none", "image", "false"]
             .map(OsString::from)
@@ -1332,6 +1406,8 @@ mod tests {
             ["--cpus", "2"],
             ["--pids-limit", "256"],
             ["--log-driver", "local"],
+            ["/bin/sh", "-c"],
+            ["/sys/fs/cgroup/memory.events", "false"],
         ] {
             assert!(
                 output
@@ -1345,6 +1421,41 @@ mod tests {
         unbounded.insert(4, "--memory=0".into());
         create_arguments("image", &unbounded).unwrap_err();
         create_arguments("missing", &input).unwrap_err();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_memory_kill_overrides_a_successful_exit() {
+        use crate::tool::Tool;
+        let tmp = tempfile::tempdir().unwrap();
+        let events = tmp.path().join("memory events");
+        let guard = |text: &str, exit: i32| {
+            crate::fs::write(&events, text.as_bytes()).unwrap();
+            Tool::WorkerShell
+                .command(tmp.path())
+                .args(["-c", super::CHECK_MEMORY, "guard"])
+                .arg(super::CHILD_OOM.to_string())
+                .arg(&events)
+                .args(["/bin/sh", "-c", r#"exit "$1""#, "child"])
+                .arg(exit.to_string())
+                .status()
+                .unwrap()
+                .code()
+                .unwrap()
+        };
+        for exit in [0, 1, 42, 124, 137] {
+            assert_eq!(guard("oom_kill 0\n", exit), exit);
+            assert_eq!(guard("low 0\noom_kill 1\n", exit), super::CHILD_OOM);
+        }
+        for text in [
+            "oom 1\n",
+            "oom_kill -1\n",
+            "oom_kill 0 1\n",
+            "oom_kill 1\noom_kill 0\n",
+        ] {
+            assert_eq!(guard(text, 0), 125);
+        }
+        assert_eq!(guard("oom_kill 0\n", super::CHILD_OOM), 125);
     }
 
     #[test]

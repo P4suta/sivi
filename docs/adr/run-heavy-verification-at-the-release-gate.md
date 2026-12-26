@@ -13,7 +13,8 @@ An early failure in a full run can also hide the result of a later verifier.
 
 Run the fast gate on push and in pull requests.
 For a release, run [Release check](../../.github/workflows/release-check.yml) on the candidate with no verifier selected.
-Require the fast gate, every verifier, mutation testing, and native tests to pass.
+Require the fast gate, every verifier, mutation testing, native tests, and the container boundary check to pass.
+The [budget decision](one-budget-per-verifier.md) assigns one hosted job to each verifier.
 Keep [container limits](bounded-container-verification.md) in both modes.
 
 A manual selection runs one verifier and skips native tests.

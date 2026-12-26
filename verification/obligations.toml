@@ -4,17 +4,6 @@
 # A Verus obligation lists the functions the pinned driver verifies for inputs of any size, each with the property its specification states.
 
 [[obligation]]
-verifier = "kani"
-source = "crates/sivi-core/src/verification_rules.rs"
-harnesses = [
-  { name = "proofs::every_admitted_worker_has_hard_cpu_memory_and_process_ceilings", covers = 2, contract = "every admitted worker has positive hard CPU, memory, and process ceilings within the campaign budget, with no swap", input_domain = "every signed 64-bit resource limit", bound = "complete" },
-  { name = "proofs::exhausted_workers_never_supply_a_complete_verdict", covers = 2, contract = "OOM, infrastructure errors, and timeout or kill statuses never supply a complete result, even when the reported exit code is zero", input_domain = "every signed 32-bit exit status and both OOM and infrastructure error flags", bound = "complete" },
-]
-probes = [
-  { harness = "proofs::rejects_a_worker_with_unlimited_memory", assertion = "NEGATIVE_VERIFICATION_CONTROL" },
-]
-
-[[obligation]]
 verifier = "verus"
 source = "crates/sivi-core/src/lib.rs"
 functions = [
