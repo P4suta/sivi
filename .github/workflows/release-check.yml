@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       verifier:
-        description: Leave blank for a full candidate check or enter one verifier name.
+        description: Leave blank for a candidate check or enter a verifier name or self-check.
         type: string
         required: false
         default: ''
@@ -21,10 +21,11 @@ env:
   MISE_TASK_RUN_AUTO_INSTALL: "false"
 
 jobs:
-  acceptance:
-    name: ${{ inputs.verifier != '' && 'Selected verifier' || 'Complete candidate verification' }}
+  gate:
+    name: Fast checks and current advisories
+    if: inputs.verifier == ''
     runs-on: ubuntu-26.04
-    timeout-minutes: ${{ inputs.verifier != '' && 20 || 360 }}
+    timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
@@ -36,31 +37,80 @@ jobs:
           install_args: >-
             rust just taplo typos actionlint zizmor
             aqua:EmbarkStudios/cargo-deny aqua:rustsec/rustsec/cargo-audit
-            aqua:nextest-rs/nextest/cargo-nextest gh
+            aqua:nextest-rs/nextest/cargo-nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: sivi-release-v1
           cache-bin: false
-      - name: Run the fast gate and every verifier, including mutation testing
-        if: inputs.verifier == ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: mise x -- just release-check
+      - run: mise x -- cargo xtask check
+      - run: mise x -- cargo xtask advisories
+
+  proofs:
+    name: Verify ${{ matrix.verifier }}
+    if: inputs.verifier != 'self-check'
+    runs-on: ubuntu-26.04
+    timeout-minutes: ${{ matrix.verifier == 'quint' && 45 || 155 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        verifier: ${{ fromJSON(inputs.verifier != '' && format('[{0}]', toJSON(inputs.verifier)) || '["kani","verus","quint","miri","fuzz","mutants"]') }}
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install_args: rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: sivi-release-v1
+          cache-bin: false
       - name: Run one verifier
-        if: inputs.verifier != ''
         env:
-          VERIFIER: ${{ inputs.verifier }}
+          VERIFIER: ${{ matrix.verifier }}
         run: mise x -- cargo xtask proofs --only "$VERIFIER"
       - name: Preserve verification evidence
-        if: always() && inputs.verifier == ''
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: proof-evidence
+          name: proof-${{ matrix.verifier }}
           path: |
             target/proofs/containers/
             target/proofs/container-build/*.log
             target/proofs/jobs/**/kani/*.json
             target/proofs/jobs/quint-*/**/*.json
+          if-no-files-found: error
+          retention-days: 5
+
+  self-check:
+    name: Check container limits
+    if: inputs.verifier == '' || inputs.verifier == 'self-check'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install_args: rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: sivi-release-v1
+          cache-bin: false
+      - run: mise x -- cargo xtask proofs --self-check
+      - name: Preserve verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proof-self-check
+          path: |
+            target/proofs/containers/
+            target/proofs/container-build/*.log
           if-no-files-found: error
           retention-days: 5
 
@@ -89,7 +139,7 @@ jobs:
   release-success:
     name: release-success
     if: always()
-    needs: [acceptance, test]
+    needs: [gate, proofs, self-check, test]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
