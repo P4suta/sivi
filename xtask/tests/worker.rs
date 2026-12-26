@@ -24,6 +24,7 @@ fn a_status_alone_never_overrides_exhaustion() {
         assert!(completed(exit, false, false));
         assert!(!completed(exit, true, false));
         assert!(!completed(exit, false, true));
+        assert!(!completed(exit, true, true));
     }
     for exit in [
         i32::MIN,
