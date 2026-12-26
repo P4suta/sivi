@@ -50,7 +50,7 @@ const MUTANT_PACKAGES: [&str; 3] = ["sivi-core", "sivi-markdown", "sivi-theme"];
 const CORE_PACKAGE: &str = "sivi-core";
 const FIXTURE_OUTPUT: &str = "target/proofs/fixtures";
 
-pub use sivi_core::verification_rules::Verifier as Step;
+pub use crate::worker::Verifier as Step;
 
 /// Which verifiers run.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -94,9 +94,15 @@ impl Options {
     }
 
     fn selection(self, root: &Path) -> Result<Plan> {
+        let selected = self.selected();
         Ok(Plan {
             inputs: containers::source_digest(root)?,
-            steps: self.selected().iter().map(|step| step.name()).collect(),
+            steps: selected.iter().map(|step| step.name()).collect(),
+            preparation_seconds: containers::PREPARATION_LIMIT.as_secs(),
+            verifier_seconds: selected
+                .into_iter()
+                .map(|step| (step.name(), containers::budget(step).as_secs()))
+                .collect(),
         })
     }
 }
@@ -105,6 +111,8 @@ impl Options {
 struct Plan {
     inputs: String,
     steps: Vec<&'static str>,
+    preparation_seconds: u64,
+    verifier_seconds: std::collections::BTreeMap<&'static str, u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1019,6 +1027,25 @@ mod tests {
             assert!(plan.plan);
             assert_eq!(plan.selected(), [step]);
         }
+    }
+
+    #[test]
+    fn the_plan_gives_each_verifier_a_budget_after_preparation() {
+        const OBSERVED_MUTATION_SECONDS: u64 = 31 * 60 + 43;
+        let root = crate::root().unwrap();
+        let plan =
+            |options: Options| serde_json::to_value(options.selection(&root).unwrap()).unwrap();
+        let full = plan(Options::default());
+        assert!(full["preparation_seconds"].as_u64().is_some_and(|s| s > 0));
+        let limits = full["verifier_seconds"].as_object().unwrap();
+        assert_eq!(limits.len(), Step::ALL.len());
+        for step in Step::ALL {
+            assert!(limits[step.name()].as_u64().is_some_and(|s| s > 0));
+        }
+        let focused = plan(Options::from_words(&["--only", "mutants"]).unwrap());
+        assert_eq!(focused["verifier_seconds"].as_object().unwrap().len(), 1);
+        assert_eq!(focused["verifier_seconds"]["mutants"], limits["mutants"]);
+        assert!(limits["mutants"].as_u64().unwrap() > OBSERVED_MUTATION_SECONDS);
     }
 
     #[test]

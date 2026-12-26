@@ -2,10 +2,10 @@
 
 use crate::fs;
 use crate::tool::{self, TIMEOUT_PROGRAM, Tool};
+use crate::worker::{self, Limits, Verifier};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use sha2::Digest as _;
-use sivi_core::verification_rules::{self, Limits};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fmt;
@@ -22,6 +22,7 @@ const LOG_DIRECTORY: &str = "target/proofs/containers";
 const POLL: Duration = Duration::from_secs(1);
 const CAMPAIGN_LIMIT: Duration = Duration::from_hours(2);
 const SELECTED_LIMIT: Duration = Duration::from_mins(20);
+pub(crate) const PREPARATION_LIMIT: Duration = Duration::from_mins(20);
 const BOUNDARY_LIMIT: Duration = Duration::from_mins(15);
 const WORKER_TIMEOUT: &str = "7200s";
 const LOG_LIMIT: &str = "10m";
@@ -53,6 +54,15 @@ const WRITABLE_DIRECTORIES: [&str; 8] = [
     "xtask/proofs/fuzz-fixture/artifacts",
     "xtask/proofs/fuzz-fixture/corpus",
 ];
+
+pub(crate) const fn budget(verifier: Verifier) -> Duration {
+    match verifier {
+        Verifier::Kani | Verifier::Mutants => Duration::from_hours(2),
+        Verifier::Miri => Duration::from_hours(1),
+        Verifier::Fuzz | Verifier::Verus => Duration::from_mins(30),
+        Verifier::Quint => Duration::from_mins(15),
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Recipe<'a> {
@@ -560,7 +570,7 @@ impl<'a> Campaign<'a> {
             "the owned worker still runs; its reservation is retained"
         );
         let result = finish(monitored, stopped).and_then(|()| {
-            if !verification_rules::completed(
+            if !worker::completed(
                 after.state.exit_code,
                 after.state.oom_killed,
                 !after.state.error.is_empty() || after.state.started_at == DOCKER_NOT_STARTED,

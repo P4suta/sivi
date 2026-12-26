@@ -21,6 +21,7 @@ pub mod report;
 pub mod structure;
 pub mod tool;
 pub mod verus;
+pub use sivi_core::verification_rules as worker;
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
