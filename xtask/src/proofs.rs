@@ -867,11 +867,6 @@ fn verify_mutants(root: &Path) -> Result<()> {
         }
         findings.extend(package_results);
     }
-    ensure!(
-        findings.is_empty(),
-        "the mutation campaign is not clean; see {MUTANTS_OUTPUT}:\n{}",
-        findings.join("\n")
-    );
     let fixture = campaign(
         root,
         Some(&root.join(MUTANTS_FIXTURE).join("Cargo.toml")),
@@ -880,7 +875,14 @@ fn verify_mutants(root: &Path) -> Result<()> {
     )?;
     ensure!(
         fixture.missed >= 1,
-        "the mutation fixture whose test asserts nothing caught every mutant; the gate cannot show it fails"
+        crate::worker::refusal("the negative fixture left no missed mutant".into())
+    );
+    ensure!(
+        findings.is_empty(),
+        crate::worker::refusal(format!(
+            "mutation failures in {MUTANTS_OUTPUT}:\n{}",
+            findings.join("\n")
+        ))
     );
     Ok(())
 }
