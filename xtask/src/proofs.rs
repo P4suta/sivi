@@ -667,6 +667,57 @@ const TIMEOUT_SUMMARY: &str = "Timeout";
 const MISSED_SUMMARY: &str = "MissedMutant";
 
 impl Outcomes {
+    fn account_for(&self, selected: &[Mutant]) -> Result<()> {
+        let mut pending = std::collections::BTreeSet::new();
+        for mutant in selected {
+            ensure!(
+                !mutant.name.is_empty() && pending.insert(&mutant.name),
+                "missing or duplicate mutant name: {}",
+                mutant.name
+            );
+        }
+        ensure!(
+            !pending.is_empty() && self.total_mutants == u64::try_from(pending.len())?,
+            "the mutation count differs from the selection or the selection is empty"
+        );
+        let Some((baseline, runs)) = self.runs.split_first() else {
+            bail!("missing mutation baseline");
+        };
+        ensure!(
+            baseline.scenario == Scenario::Baseline && baseline.summary == "Success",
+            "the mutation baseline did not pass"
+        );
+        for run in runs {
+            let Scenario::Mutant(mutant) = &run.scenario else {
+                bail!("duplicate mutation baseline");
+            };
+            ensure!(
+                pending.remove(&mutant.name),
+                "unexpected or repeated mutant: {}",
+                mutant.name
+            );
+            ensure!(
+                matches!(
+                    run.summary.as_str(),
+                    "CaughtMutant" | MISSED_SUMMARY | TIMEOUT_SUMMARY | "Unviable"
+                ),
+                "unknown mutation outcome: {}",
+                run.summary
+            );
+        }
+        ensure!(pending.is_empty(), "missing mutation outcomes: {pending:?}");
+        for (summary, count) in [
+            ("CaughtMutant", self.caught),
+            (MISSED_SUMMARY, self.missed),
+            (TIMEOUT_SUMMARY, self.timeout),
+            ("Unviable", self.unviable),
+        ] {
+            let observed = runs.iter().filter(|run| run.summary == summary).count();
+            ensure!(u64::try_from(observed)? == count, "wrong {summary} count");
+        }
+        Ok(())
+    }
+
     /// The names of the mutants whose outcome is `summary`.
     #[must_use]
     pub fn named(&self, summary: &str) -> Vec<String> {
@@ -701,12 +752,13 @@ fn campaign(
     }
     command.arg("--output").arg(output);
     tool::status(&mut command, "cargo mutants")?;
-    let path = output.join("mutants.out/outcomes.json");
-    if !fs::is_file(&path)? {
-        return Ok(Outcomes::NONE);
-    }
-    let bytes = fs::read(&path)?;
-    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+    let reports = output.join("mutants.out");
+    let listed: Vec<Mutant> = serde_json::from_slice(&fs::read(&reports.join("mutants.json"))?)
+        .context("parse the selected mutants")?;
+    let outcomes: Outcomes = serde_json::from_slice(&fs::read(&reports.join("outcomes.json"))?)
+        .context("parse the mutation outcomes")?;
+    outcomes.account_for(&listed)?;
+    Ok(outcomes)
 }
 
 impl Outcomes {
@@ -910,6 +962,51 @@ mod tests {
         Harness, Harnesses, KaniReport, MISSED_SUMMARY, Manifest, Options, Outcomes, Step,
         TIMEOUT_SUMMARY, check_negative, check_positive, inventory_findings,
     };
+
+    fn complete_campaign() -> Outcomes {
+        serde_json::from_str(
+            r#"{"total_mutants":4,"missed":1,"caught":1,"timeout":1,"unviable":1,"outcomes":[
+                {"scenario":"Baseline","summary":"Success"},
+                {"scenario":{"Mutant":{"name":"b"}},"summary":"CaughtMutant"},
+                {"scenario":{"Mutant":{"name":"a"}},"summary":"MissedMutant"},
+                {"scenario":{"Mutant":{"name":"c"}},"summary":"Timeout"},
+                {"scenario":{"Mutant":{"name":"d"}},"summary":"Unviable"}
+            ]}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_completed_campaign_accounts_for_the_whole_selection() {
+        let selected = ["a", "b", "c", "d"].map(|name| super::Mutant { name: name.into() });
+        let complete = complete_campaign();
+        complete.account_for(&selected).unwrap();
+        assert!(complete.account_for(&[]).is_err());
+        assert!(complete.account_for(&selected[..3]).is_err());
+        let mut duplicate = selected.clone();
+        duplicate[0] = duplicate[1].clone();
+        assert!(complete.account_for(&duplicate).is_err());
+        for index in 0..complete.runs.len() {
+            let mut partial = complete.clone();
+            partial.runs.remove(index);
+            assert!(partial.account_for(&selected).is_err());
+            let mut repeated = complete.clone();
+            repeated.runs.push(repeated.runs[index].clone());
+            assert!(repeated.account_for(&selected).is_err());
+            let mut failed = complete.clone();
+            failed.runs[index].summary = "Failure".into();
+            assert!(failed.account_for(&selected).is_err());
+        }
+        let mut other = complete.clone();
+        other.runs[2].scenario = other.runs[1].scenario.clone();
+        assert!(other.account_for(&selected).is_err());
+        let mut wrong = complete.clone();
+        wrong.runs[1].summary = MISSED_SUMMARY.into();
+        assert!(wrong.account_for(&selected).is_err());
+        wrong = complete;
+        wrong.total_mutants = u64::MAX;
+        assert!(wrong.account_for(&selected).is_err());
+    }
 
     #[test]
     fn the_outcomes_name_the_mutants_behind_each_count() {
