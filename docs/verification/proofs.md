@@ -51,7 +51,6 @@ The interface must keep quitting one key away, run one build at a time, and keep
 | `color_rules` | the light table rises and every channel reads back; every color has a luminance within one; the ratio of any two luminances lies from one to twenty-one and is one for equal luminances; a channel over another lies between the two and is either one at the ends; the symmetry of a contrast and the Oklab form of every gray are held by tests, since the root searches lie beyond the solver's budget | — |
 | `palette_rules` | the hues of every harmony lie within the turn, start at the seed, read as the harmony says, and form at most three families; three hues form at least one family and at most three, one when they lie within the span | — |
 | `ui_rules` | both streams must be terminals before the interface opens; the quit key leaves every state quitting; a build starts only when none runs or the one that ran has ended; every selection stays within its count after every event, over every state and event | — |
-| `verification_rules` | Workers run within processor, memory, swap, and process limits, and an incomplete run supplies no verdict. | None |
 
 The [publication tests](../../crates/sivi/src/publish.rs) interrupt the file operations after creation, writing, sync, and rename.
 The target holds the old bytes until the rename and the complete replacement afterward.
