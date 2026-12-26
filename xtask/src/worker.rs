@@ -69,6 +69,35 @@ impl Verifier {
     }
 }
 
+#[derive(Debug)]
+struct Refusal(String);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+pub(crate) fn refusal(reason: String) -> anyhow::Error {
+    anyhow::Error::msg(Refusal(reason))
+}
+
+pub(crate) enum Verdict {
+    Held,
+    Refused(anyhow::Error),
+    Incomplete(anyhow::Error),
+}
+
+impl From<anyhow::Result<()>> for Verdict {
+    fn from(result: anyhow::Result<()>) -> Self {
+        match result {
+            Ok(()) => Self::Held,
+            Err(error) if error.is::<Refusal>() => Self::Refused(error),
+            Err(error) => Self::Incomplete(error),
+        }
+    }
+}
+
 /// Whether an observed worker termination supplies a complete result.
 #[must_use]
 pub const fn completed(exit_code: i32, interrupted: bool) -> bool {

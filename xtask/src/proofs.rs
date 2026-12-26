@@ -808,6 +808,24 @@ fn verify_native(root: &Path, step: Step) -> Result<()> {
     Ok(())
 }
 
+fn check_all(steps: &[Step], mut verify: impl FnMut(Step) -> Result<()>) -> Result<()> {
+    use crate::worker::Verdict;
+    let mut failures = Vec::new();
+    for &step in steps {
+        let name = step.name();
+        match Verdict::from(verify(step)) {
+            Verdict::Held => {}
+            Verdict::Refused(error) => failures.push(format!("{name} refused: {error:#}")),
+            Verdict::Incomplete(error) => {
+                failures.push(format!("{name} incomplete: {error:#}"));
+                break;
+            }
+        }
+    }
+    ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
 /// Runs selected verifiers serially, stopping when evidence is incomplete.
 ///
 /// # Errors
@@ -820,24 +838,21 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
         return Ok(());
     }
     let campaign = Campaign::open(root)?;
-    let result = (|| {
-        for name in &plan.steps {
-            let step = Step::named(name).context("invalid planned verifier")?;
-            eprintln!("proofs: {}", step.name());
-            campaign.prepare(step);
-            match step {
-                Step::Quint => crate::quint::verify(root, &campaign)?,
-                Step::Kani | Step::Verus | Step::Miri | Step::Fuzz | Step::Mutants => {
-                    containers::rust_worker(root, &campaign, &["proof-worker", step.name()])?;
-                }
+    let result = check_all(&options.selected(), |step| {
+        eprintln!("proofs: {}", step.name());
+        campaign.prepare(step);
+        let verified = match step {
+            Step::Quint => crate::quint::verify(root, &campaign),
+            Step::Kani | Step::Verus | Step::Miri | Step::Fuzz | Step::Mutants => {
+                containers::rust_worker(root, &campaign, &["proof-worker", step.name()])
             }
-            ensure!(
-                containers::source_digest(root)? == plan.inputs,
-                "verification inputs changed during the campaign"
-            );
-        }
-        Ok(())
-    })();
+        };
+        ensure!(
+            containers::source_digest(root)? == plan.inputs,
+            "verification inputs changed during the campaign"
+        );
+        verified
+    });
     containers::finish(result, campaign.close())
 }
 
@@ -988,6 +1003,38 @@ mod tests {
             assert!(plan.plan);
             assert_eq!(plan.selected(), [step]);
         }
+    }
+
+    #[test]
+    fn refusals_accumulate_but_incomplete_results_stop_the_campaign() {
+        let mut ran = Vec::new();
+        let steps = [Step::Quint, Step::Verus, Step::Fuzz, Step::Miri];
+        let error = super::check_all(&steps, |step| {
+            ran.push(step);
+            if matches!(step, Step::Quint | Step::Fuzz) {
+                Err(crate::worker::refusal("property".into()))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(ran, steps);
+        let all = format!("{error:#}");
+        assert!(all.contains("quint") && all.contains("fuzz"));
+        ran.clear();
+        let incomplete = super::check_all(&steps, |step| {
+            ran.push(step);
+            match step {
+                Step::Quint => Err(crate::worker::refusal("property".into())),
+                Step::Verus => Err(anyhow::anyhow!("engine offline")),
+                Step::Miri | Step::Fuzz | Step::Kani | Step::Mutants => Ok(()),
+            }
+        })
+        .unwrap_err();
+        assert_eq!(ran, [Step::Quint, Step::Verus]);
+        let stopped = format!("{incomplete:#}");
+        assert!(stopped.contains("quint") && stopped.contains("engine offline"));
+        super::check_all(&steps, |_| Ok(())).unwrap();
     }
 
     #[test]

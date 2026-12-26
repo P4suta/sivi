@@ -954,8 +954,10 @@ pub fn rust_worker(root: &Path, campaign: &Campaign<'_>, words: &[&str]) -> Resu
     let output = rust_output(root, campaign, words, RustStage::Proofs)?;
     ensure!(
         output.status.success(),
-        "proof worker failed with {}; see target/proofs/jobs",
-        output.status
+        worker::refusal(format!(
+            "proof worker failed with {}; see target/proofs/jobs",
+            output.status
+        ))
     );
     Ok(())
 }
