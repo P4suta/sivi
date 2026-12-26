@@ -532,7 +532,7 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        let memory = sivi_core::verification_rules::MEMORY_BYTES;
+        let memory = crate::worker::Limits::STANDARD.memory;
         assert!(heap > 0 && heap * GIB <= memory / 2);
         assert!(stack > 0 && stack * MIB <= memory / 64);
         assert_eq!(config["workers"], 1);
