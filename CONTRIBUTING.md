@@ -64,6 +64,7 @@ On a personal development machine, don't run Kani, Verus, Miri, cargo-fuzz, carg
 The [container runner](docs/adr/bounded-container-verification.md) limits memory use during verification.
 Use `just proofs --only STEP --plan` to check a verifier name without starting a container.
 Use `just proofs --status` to inspect reservations and `just proofs --cleanup ID` to recover an interrupted campaign by its full reservation ID.
-The separate `just proofs --self-check` exercises the container boundary, including an intentional memory-limit stop, and supplies no proof receipt.
+Run `just proofs --self-check` to exercise the container boundary, including a child process that exceeds the memory limit.
+Inspect the limits, exit states, and output in `target/proofs/containers/`.
 
 The [decision record](docs/adr/run-heavy-verification-at-the-release-gate.md) explains the split and its costs.

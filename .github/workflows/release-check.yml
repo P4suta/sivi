@@ -57,7 +57,6 @@ jobs:
         with:
           name: proof-evidence
           path: |
-            target/proofs/receipts/
             target/proofs/containers/
             target/proofs/container-build/*.log
             target/proofs/jobs/**/kani/*.json
